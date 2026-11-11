@@ -11,7 +11,7 @@ def houghJohnson(red):
 	lines =cv2.HoughLinesP(redEdge, rho=1, theta=np.pi/180, threshold=50, minLineLength=40, maxLineGap=10)#gets the cup lines (possible problems can appear if cups are too close together)
 	return lines
 
-def lineElim(lines,depth)
+def lineElim(lines,depth):
 	N = lines.shape(0)#number of lines
 	N_left = N #number left after elimination
 	
