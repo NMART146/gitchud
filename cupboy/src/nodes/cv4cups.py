@@ -16,9 +16,17 @@ def lineElim(lines,depth):
 	N = lines.shape(0)#number of lines
 	N_left = N #number left after elimination
 
-	while N_left > 2:
+	#while N_left > 2:
+	return lines #replace once you figure out how to do this fnc
         
-	
+def gaussianLaplacianEulerianPointRelocationProgramForAmerica(points):
+	highX = max(points[0,0,0],points[1,0,0])
+	lowX = min(points[0,0,0],points[1,0,0])
+	midX = highX-lowX
+	midY = max(points[0,0,1],points[0,0,3])-min(points[0,0,1],points[0,0,3])
+	return midX,midY
+
+
 
 class cv4cups(Node):
 	def __init__(self):
@@ -35,6 +43,9 @@ class cv4cups(Node):
 		greenImg = colorImg[:,:,1] #green channel
 		lines = houghJohnson(redImg) #finds lines in red channel
 		cupLines = lineElim(lines,depthImg) #eliminates bad candidates
+		centerPoint = ImageCoord()
+		centerPoint.imgCoord = gaussianLaplacianEulerianPointRelocationProgramForAmerica(cupLines)
+		self.publisher_.publish(centerPoint)
 		
 
 
