@@ -11,8 +11,12 @@ def houghJohnson(red):
 	lines =cv2.HoughLinesP(redEdge, rho=1, theta=np.pi/180, threshold=50, minLineLength=40, maxLineGap=10)#gets the cup lines (possible problems can appear if cups are too close together)
 	return lines
 
-def lineElim(lines)
+def lineElim(lines,depth)
+	N = lines.shape(0)#number of lines
+	N_left = N #number left after elimination
 	
+	while N_left > 2:
+        
 	
 
 class cv4cups(Node):
@@ -26,8 +30,10 @@ class cv4cups(Node):
         colorImg = self.bridge.imgmsg_to_cv2(msg.rgb, desired_encoding='bgr8') #3 channels for blue, green, and red. Idk the camera size so we gotta generalize
 		depthImg = self.bridge.imgmsg_to_cv2(msg.depth, desired_encoding='passthrough') #16 bit array in mm
 		gray = cv2.cvtColor(cv_color, cv2.COLOR_BGR2GRAY) #grayscale cuz its useful
-		redImg = colorImg[:,:,2] #red channel shows constrast between bg and cup
-		lines = houghJohnson(redImg)
+		redImg = colorImg[:,:,2] #red channel
+		greenImg = colorImg[:,:,1] #green channel
+		lines = houghJohnson(redImg) #finds lines in red channel
+		cupLines = lineElim(lines,depthImg) #eliminates bad candidates
 		
 
 
