@@ -21,4 +21,6 @@ class ManagerNode(Node):
 
         #Create publisher to ik_node and drive_node
 
+    def start(self):
+        #default john pose
         
