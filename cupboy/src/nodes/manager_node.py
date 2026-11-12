@@ -17,7 +17,7 @@ class ManagerNode(Node):
         self.arm_pub = self.create_publisher(ForwardMsg, 'arm_control', 10)
         self.grib_pub = self.create_publisher(GripMsg, 'grip_control', 10)
 
-        #Create subscription to all topics
+        #Create subscription to all topics lol
 
         #Create publisher to ik_node and drive_node
 
