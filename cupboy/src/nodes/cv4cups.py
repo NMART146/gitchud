@@ -5,6 +5,7 @@ import numpy as np
 from msgs.msg import ImageCoord
 from cv_bridge import CvBridge
 from sensor_msgs.msg import CameraInfo
+#import RGBD message (i havent looked into this yet but i think lab2 has it or smthg. def need the orbbec pkg tho)
 
 
 
