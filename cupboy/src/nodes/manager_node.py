@@ -15,12 +15,15 @@ class ManagerNode(Node):
         self.cupPlace_Josh = False
 
         self.arm_pub = self.create_publisher(ForwardMsg, 'arm_control', 10)
-        self.grib_pub = self.create_publisher(GripMsg, 'grip_control', 10)
+        self.grip_pub = self.create_publisher(GripMsg, 'grip_control', 10)
+
 
         #Create subscription to all topics lol
 
+        self.arm_sub = self.create_subscription(ForwardMsg, 'arm_control', self.arm_callback, 10)
+        self.grip_sub = self.create_subscription(GripMsg, 'grip_control', self.grip_callback, 10)
+        self.drive_sub = self.create_subscription(ForwardMsg, 'drive_control', self.drive_callback, 10)
+
         #Create publisher to ik_node and drive_node
 
-    def start(self):
-        #default john pose
         
