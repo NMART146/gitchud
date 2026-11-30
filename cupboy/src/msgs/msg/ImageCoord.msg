@@ -1,1 +1,1 @@
-int64[2] imgCoord
+int64[3] imgCoord # img x, y, and depth
