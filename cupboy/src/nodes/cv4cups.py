@@ -4,13 +4,11 @@ import cv2
 import numpy as np
 from msgs.msg import ImageCoord
 from cv_bridge import CvBridge
-from sensor_msgs.msg import CameraInfo
-#import RGBD message (i havent looked into this yet but i think lab2 has it or smthg. def need the orbbec pkg tho)
-
+from realsense2_camera_msgs.msg import RGBD # change to 'from msgs.msg import RGBD' if it's in your custom msgs package
 
 
 def frigginDepthElim(red_mask, depthImg):
-	cutoff = 100 # dist cuttoff in mm (will adjust later, once we get it detecting a single cup, because multiple cup routine will have increased necessary depth as routine goes on)
+	cutoff = 1500 # dist cuttoff in mm (will adjust later, once we get it detecting a single cup, because multiple cup routine will have increased necessary depth as routine goes on)
 	depth_mask = np.where((depthImg > 0) & (depthImg < cutoff), 1, 0).astype(np.uint8) # binary mask of pixels where depth is below cutoff
 	single_cup = cv2.bitwise_and(red_mask, red_mask, mask=depth_mask) # bitwised & op to single out one cup
 	return single_cup
@@ -38,15 +36,8 @@ class cv4cups(Node):
 		self.fy = None
 		self.cx = None
 		self.cy = None
-		self.camera_info_sub = self.create_subscription(CameraInfo, '/depth_cam/color/camera_info', self.camera_info_callback, 10)
-		self.subscription = self.create_subscription(RGBD, '/camera/rgbd', self.listener_callback, 10)
-		self.publisher_ = self.create_publisher(ImageCoord, '/imgCoord', 10)
-
-	def camera_info_callback(self, msg):
-		self.fx = msg.k[0]
-		self.fy = msg.k[4]
-		self.cx = msg.k[2]
-		self.cy = msg.k[5]
+		self.rgbd_sub = self.create_subscription(RGBD, '/depth_cam/rgbd', self.listener_callback, 10)
+		self.coord_pub = self.create_publisher(ImageCoord, '/imgCoord', 10)
 
 	def get_median_depth_m(self, depthImg, contour):
 		mask = np.zeros(depthImg.shape, dtype=np.uint8)
@@ -66,6 +57,10 @@ class cv4cups(Node):
 		return x, y, z_m
 
 	def listener_callback(self, msg):
+		self.fx = msg.rgb_camera_info.k[0]
+		self.fy = msg.rgb_camera_info.k[4]
+		self.cx = msg.rgb_camera_info.k[2]
+		self.cy = msg.rgb_camera_info.k[5]
 		colorImg = self.bridge.imgmsg_to_cv2(msg.rgb, desired_encoding='bgr8') #3 channels for blue, green, and red. Idk the camera size so we gotta generalize
 		depthImg = self.bridge.imgmsg_to_cv2(msg.depth, desired_encoding='passthrough') #depth img in mm (16bit i think)
 		hsv = cv2.cvtColor(colorImg, cv2.COLOR_BGR2HSV) # hsv is apparently gods gift to cv so we are using this
@@ -73,7 +68,6 @@ class cv4cups(Node):
 		red = cv2.inRange(hsv, (0, 150, 50), (10, 255, 255)) # grabs the first range of red with saturation in mind and nearly all brightness levels
 		red2 = cv2.inRange(hsv, (160, 150, 50), (180, 255, 255)) # grabs second range of red with same constraints
 		red_mask = cv2.bitwise_or(red, red2) # red and red, in COMBINATION
-		red_mask = cv2.GaussianBlur(red_mask, (5, 5), 0) # possibly hinders detection, possibly smooths out glare, idk really
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel)
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
 		single_cup = frigginDepthElim(red_mask, depthImg) # mask with a predetermined depth cuttoff to single out a cup hopefully, and I'll add dynamic depth cuttoff
@@ -94,7 +88,7 @@ class cv4cups(Node):
 		coord_msg.x = float(full_point[0])
 		coord_msg.y = float(full_point[1])
 		coord_msg.z = float(full_point[2])
-		self.publisher_.publish(coord_msg) # coord of cup according to base link
+		self.coord_pub.publish(coord_msg) # coord of cup according to base link
 
 
 def main(args=None):
