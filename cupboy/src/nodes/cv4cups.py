@@ -8,22 +8,22 @@ from realsense2_camera_msgs.msg import RGBD # change to 'from msgs.msg import RG
 
 
 def frigginDepthElim(red_mask, depthImg):
-	cutoff = 1500 # dist cuttoff in mm (will adjust later, once we get it detecting a single cup, because multiple cup routine will have increased necessary depth as routine goes on)
 	depth_mask = np.where((depthImg > 0) & (depthImg < cutoff), 1, 0).astype(np.uint8) # binary mask of pixels where depth is below cutoff
 	single_cup = cv2.bitwise_and(red_mask, red_mask, mask=depth_mask) # bitwised & op to single out one cup
 	return single_cup
 
 
 def gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup):
-	contours, _ = cv2.findContours(single_cup, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE) # blob contours
-	if contours: # checks if contours are returned, if not we should add a repositioning routine and try again
-		largest_contour = max(contours, key=cv2.contourArea) # largest cup of all the cups, aka cupboy
-		M = cv2.moments(largest_contour)
+	contours, _ = cv2.findContours(single_cup, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+	results = []
+	for contour in contours:
+		M = cv2.moments(contour)
 		if M["m00"] != 0:
-			cx = int(M["m10"] / M["m00"]) # centroid of x
-			cy = int(M["m01"] / M["m00"]) # centroid of y
-			return (cx, cy), largest_contour
-	return None, None
+			cx = int(M["m10"] / M["m00"])
+			cy = int(M["m01"] / M["m00"])
+			results.append(((cx, cy), contour))
+                
+	return results # Returns a list of ((cx, cy), contour) tuples
 
 
 
@@ -36,6 +36,7 @@ class cv4cups(Node):
 		self.fy = None
 		self.cx = None
 		self.cy = None
+		self.depth_cutoff = 1500 # initial depth cutoff in mm, will be adjusted dynamically later
 		self.rgbd_sub = self.create_subscription(RGBD, '/depth_cam/rgbd', self.listener_callback, 10)
 		self.coord_pub = self.create_publisher(ImageCoord, '/imgCoord', 10)
 
@@ -73,6 +74,23 @@ class cv4cups(Node):
 		single_cup = frigginDepthElim(red_mask, depthImg) # mask with a predetermined depth cuttoff to single out a cup hopefully, and I'll add dynamic depth cuttoff
 		single_cup = (single_cup > 0).astype(np.uint8) * 255 # cv2 hates binary maps for future functions so here we are
 		point, largest_contour = gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup) # finds the rough center of the single cup
+		one_cup = 0
+		iters = 0
+		while one_cup == 0 and iters < 5:
+			if point.length > 1:
+				self.depth_cutoff -= 50
+				single_cup = frigginDepthElim(red_mask, depthImg)
+				single_cup = (single_cup > 0).astype(np.uint8)*255
+				iters += 1
+			elif point.length < 1:
+				self.depth_cutoff += 50
+				single_cup = frigginDepthElim(red_mask, depthImg)
+				single_cup = (single_cup > 0).astype(np.uint8)*255
+				iters += 1
+			else:
+				one_cup = 1
+				break
+			
 		if point is None:
 			return
 		debugImg = single_cup.copy() # this was just so i could save the image during testing
