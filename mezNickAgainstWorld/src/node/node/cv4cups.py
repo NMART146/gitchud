@@ -66,8 +66,8 @@ class cv4cups(Node):
 		depthImg = self.bridge.imgmsg_to_cv2(msg.depth, desired_encoding='passthrough') #depth img in mm (16bit i think)
 		hsv = cv2.cvtColor(colorImg, cv2.COLOR_BGR2HSV) # hsv is apparently gods gift to cv so we are using this
 		kernel = np.ones((15, 15), np.uint8) # size determines sensitivity to glare. adjust when testing on real cups
-		red = cv2.inRange(hsv, (0, 150, 50), (10, 255, 255)) # grabs the first range of red with saturation in mind and nearly all brightness levels
-		red2 = cv2.inRange(hsv, (160, 150, 50), (180, 255, 255)) # grabs second range of red with same constraints
+		red = cv2.inRange(hsv, (0, 100, 50), (10, 255, 255)) # grabs the first range of red with saturation in mind and nearly all brightness levels
+		red2 = cv2.inRange(hsv, (160, 100, 50), (180, 255, 255)) # grabs second range of red with same constraints
 		red_mask = cv2.bitwise_or(red, red2) # red and red, in COMBINATION
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel)
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
