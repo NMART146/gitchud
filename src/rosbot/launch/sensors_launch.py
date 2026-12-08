@@ -1,4 +1,4 @@
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_share_directory, get_package_prefix, PackageNotFoundError
 import launch
 import launch_ros.actions
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
@@ -8,7 +8,26 @@ from launch.substitutions import LaunchConfiguration
 import os
 def generate_launch_description():
     # Find the location of the package on your computer
-    camera_pkg_path = get_package_share_directory('orbbec_camera')
+    # The camera package lives in ~/third_party/orbbec_ws/src and is discovered
+    # from ~/third_party/orbbec_ws/install after that overlay is sourced.
+    try:
+        camera_pkg_path = get_package_share_directory('orbbec_camera')
+    except PackageNotFoundError as exc:
+        raise RuntimeError(
+            'Cannot locate orbbec_camera. First source '
+            '~/third_party/orbbec_ws/install/local_setup.zsh (or .bash) '
+            'after sourcing ROS Humble.'
+        ) from exc
+    # Reject stale Orbbec installs from the lab workspace or ~/ros2_ws.
+    camera_prefix = os.path.realpath(get_package_prefix('orbbec_camera'))
+    desired_prefix = os.path.realpath(os.path.expanduser('~/third_party/orbbec_ws/install'))
+    if not (camera_prefix == desired_prefix or camera_prefix.startswith(desired_prefix + os.sep)):
+        raise RuntimeError(
+            f'orbbec_camera resolves to {camera_prefix}, not {desired_prefix}. '
+            'Source /opt/ros/humble first, then the third-party Orbbec '
+            'overlay, and finally the lab workspace. Remove old Orbbec '
+            'build/install artifacts from the lab workspace if needed.'
+        )
     rosbot_pkg_path = get_package_share_directory('rosbot')
     laser_filters_config = os.path.join(rosbot_pkg_path, 'config/lidar_filters_config_a1.yaml')
 
