@@ -7,7 +7,7 @@ from cv_bridge import CvBridge
 from realsense2_camera_msgs.msg import RGBD # change to 'from msgs.msg import RGBD' if it's in your custom msgs package
 
 
-def frigginDepthElim(red_mask, depthImg):
+def frigginDepthElim(red_mask, depthImg, cutoff):
 	depth_mask = np.where((depthImg > 0) & (depthImg < cutoff), 1, 0).astype(np.uint8) # binary mask of pixels where depth is below cutoff
 	single_cup = cv2.bitwise_and(red_mask, red_mask, mask=depth_mask) # bitwised & op to single out one cup
 	return single_cup
@@ -71,21 +71,24 @@ class cv4cups(Node):
 		red_mask = cv2.bitwise_or(red, red2) # red and red, in COMBINATION
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel)
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
-		single_cup = frigginDepthElim(red_mask, depthImg) # mask with a predetermined depth cuttoff to single out a cup hopefully, and I'll add dynamic depth cuttoff
+		single_cup = frigginDepthElim(red_mask, depthImg, self.depth_cutoff) # mask with a predetermined depth cuttoff to single out a cup hopefully, and I'll add dynamic depth cuttoff
 		single_cup = (single_cup > 0).astype(np.uint8) * 255 # cv2 hates binary maps for future functions so here we are
 		point, largest_contour = gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup) # finds the rough center of the single cup
 		one_cup = 0
 		iters = 0
+		self.depth_cutoff = 1500
 		while one_cup == 0 and iters < 5:
-			if point.length > 1:
+			if len(point) > 1:
 				self.depth_cutoff -= 50
-				single_cup = frigginDepthElim(red_mask, depthImg)
+				single_cup = frigginDepthElim(red_mask, depthImg, self.depth_cutoff)
 				single_cup = (single_cup > 0).astype(np.uint8)*255
+				point, largest_contour = gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup)
 				iters += 1
-			elif point.length < 1:
+			elif len(point) < 1:
 				self.depth_cutoff += 50
-				single_cup = frigginDepthElim(red_mask, depthImg)
+				single_cup = frigginDepthElim(red_mask, depthImg, self.depth_cutoff)
 				single_cup = (single_cup > 0).astype(np.uint8)*255
+				point, largest_contour = gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup)
 				iters += 1
 			else:
 				one_cup = 1
