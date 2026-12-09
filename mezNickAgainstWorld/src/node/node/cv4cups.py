@@ -4,7 +4,8 @@ import cv2
 import numpy as np
 from rosbot_msgs.msg import ImageCoord
 from cv_bridge import CvBridge
-from realsense2_camera_msgs.msg import RGBD # change to 'from msgs.msg import RGBD' if it's in your custom msgs package
+from sensor_msgs.msg import Image, CameraInfo
+from message_filters import Subscriber, ApproximateTimeSynchronizer
 
 
 def frigginDepthElim(red_mask, depthImg, cutoff):
@@ -37,8 +38,12 @@ class cv4cups(Node):
 		self.cx = None
 		self.cy = None
 		self.depth_cutoff = 1500 # initial depth cutoff in mm, will be adjusted dynamically later
-		self.rgbd_sub = self.create_subscription(RGBD, '/depth_cam/rgbd', self.listener_callback, 10)
+		self.color_sub = Subscriber(self, Image, '/depth_cam/color/image_raw')
+		self.depth_sub = Subscriber(self, Image, '/depth_cam/depth/image_raw')
+		self.camera_info_sub = self.create_subscription(CameraInfo, '/depth_cam/color/camera_info', self.camera_info_callback, 10)
 		self.coord_pub = self.create_publisher(ImageCoord, '/imgCoord', 10)
+		self.sync = ApproximateTimeSynchronizer([self.color_sub, self.depth_sub], queue_size=10, slop=0.08)
+		self.sync.registerCallback(self.listener_callback)
 
 	def get_median_depth_m(self, depthImg, contour):
 		mask = np.zeros(depthImg.shape, dtype=np.uint8)
@@ -57,13 +62,9 @@ class cv4cups(Node):
 		y = (v - self.cy) * z_m / self.fy
 		return x, y, z_m
 
-	def listener_callback(self, msg):
-		self.fx = msg.rgb_camera_info.k[0]
-		self.fy = msg.rgb_camera_info.k[4]
-		self.cx = msg.rgb_camera_info.k[2]
-		self.cy = msg.rgb_camera_info.k[5]
-		colorImg = self.bridge.imgmsg_to_cv2(msg.rgb, desired_encoding='bgr8') #3 channels for blue, green, and red. Idk the camera size so we gotta generalize
-		depthImg = self.bridge.imgmsg_to_cv2(msg.depth, desired_encoding='passthrough') #depth img in mm (16bit i think)
+	def listener_callback(self, color, depth):
+		colorImg = self.bridge.imgmsg_to_cv2(color, desired_encoding='bgr8') #3 channels for blue, green, and red. Idk the camera size so we gotta generalize
+		depthImg = self.bridge.imgmsg_to_cv2(depth, desired_encoding='passthrough') #depth img in mm (16bit i think)
 		hsv = cv2.cvtColor(colorImg, cv2.COLOR_BGR2HSV) # hsv is apparently gods gift to cv so we are using this
 		kernel = np.ones((15, 15), np.uint8) # size determines sensitivity to glare. adjust when testing on real cups
 		red = cv2.inRange(hsv, (0, 100, 50), (10, 255, 255)) # grabs the first range of red with saturation in mind and nearly all brightness levels
@@ -73,33 +74,37 @@ class cv4cups(Node):
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
 		single_cup = frigginDepthElim(red_mask, depthImg, self.depth_cutoff) # mask with a predetermined depth cuttoff to single out a cup hopefully, and I'll add dynamic depth cuttoff
 		single_cup = (single_cup > 0).astype(np.uint8) * 255 # cv2 hates binary maps for future functions so here we are
-		point, largest_contour = gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup) # finds the rough center of the single cup
+		point, contour = gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup) # finds the rough center of the single cup
 		one_cup = 0
 		iters = 0
 		self.depth_cutoff = 1500
-		while one_cup == 0 and iters < 5:
+		while one_cup == 0 and iters < 5: # dynamic cutoff IS HERE!!!
 			if len(point) > 1:
 				self.depth_cutoff -= 50
 				single_cup = frigginDepthElim(red_mask, depthImg, self.depth_cutoff)
 				single_cup = (single_cup > 0).astype(np.uint8)*255
-				point, largest_contour = gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup)
+				point, contour = gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup)
 				iters += 1
 			elif len(point) < 1:
 				self.depth_cutoff += 50
 				single_cup = frigginDepthElim(red_mask, depthImg, self.depth_cutoff)
 				single_cup = (single_cup > 0).astype(np.uint8)*255
-				point, largest_contour = gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup)
+				point, contour = gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup)
 				iters += 1
 			else:
 				one_cup = 1
 				break
+		if one_cup == 0:
+			i = min(enumerate(point), key=lambda x: x[1][0]) # isolates the leftmost point index if one cup cant be found with depth adj
+			point = point[i]
+			contour = [contour[i]]
 			
 		if point is None:
 			return
 		debugImg = single_cup.copy() # this was just so i could save the image during testing
 		debugImg = cv2.cvtColor(single_cup, cv2.COLOR_GRAY2BGR)
 		debugImg = cv2.circle(debugImg, point, 5, (255, 0, 0), 3)
-		depth_point = self.get_median_depth_m(depthImg, largest_contour)
+		depth_point = self.get_median_depth_m(depthImg, contour)
 		if depth_point is None:
 			return
 		full_point = self.pixel_to_3d(point[0], point[1], depth_point) # full point in 3d camera space
@@ -110,6 +115,12 @@ class cv4cups(Node):
 		coord_msg.y = float(full_point[1])
 		coord_msg.z = float(full_point[2])
 		self.coord_pub.publish(coord_msg) # coord of cup according to base link
+
+	def camera_info_callback(self, msg): # camera geom variables
+		self.fx = msg.k[0]
+		self.fy = msg.k[4]
+		self.cx = msg.k[2]
+		self.cy = msg.k[5]
 
 
 def main(args=None):
