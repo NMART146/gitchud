@@ -26,6 +26,18 @@ def gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup):
                 
 	return results # Returns a list of ((cx, cy), contour) tuples
 
+def coord_adjust(point):
+	x = point[0]
+	y = point[1]
+	radius = 0.05 # filler value for cup radius
+	angle = np.arctan2(point[1], point[0])
+	x_adj = x+radius*np.cos(angle)
+	y_adj = y+radius*np.sin(angle)
+	point[0] = x_adj
+	point[1] = y_adj
+	point[2] = point[2]
+	return point
+
 
 
 class cv4cups(Node):
@@ -110,6 +122,7 @@ class cv4cups(Node):
 		full_point = self.pixel_to_3d(point[0], point[1], depth_point) # full point in 3d camera space
 		if full_point is None:
 			return
+		full_point = coord_adjust(full_point)
 		coord_msg = ImageCoord()
 		coord_msg.x = float(full_point[0])
 		coord_msg.y = float(full_point[1])
