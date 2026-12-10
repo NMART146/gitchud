@@ -55,7 +55,6 @@ class cv4cups(Node):
 		self.cx = None
 		self.cy = None
 		self.depth_cutoff = 0 # initial depth cutoff in mm, adjusted dynamically per frame mm
-		# sensor-data QoS (best effort) can receive from both reliable and best-effort camera publishers
 		self.color_sub = Subscriber(self, Image, '/depth_cam/color/image_raw', qos_profile=qos_profile_sensor_data)
 		self.depth_sub = Subscriber(self, Image, '/depth_cam/depth/image_raw', qos_profile=qos_profile_sensor_data)
 		self.camera_info_sub = self.create_subscription(CameraInfo, '/depth_cam/color/camera_info', self.camera_info_callback, qos_profile_sensor_data)
@@ -66,7 +65,7 @@ class cv4cups(Node):
 
 	def get_median_depth_m(self, depthImg, contour):
 		mask = np.zeros(depthImg.shape, dtype=np.uint8)
-		cv2.drawContours(mask, [contour], -1, 255, -1) # expects ONE contour; it gets wrapped in a list here
+		cv2.drawContours(mask, [contour], -1, 255, -1) # expects ONE contour
 		kernel = np.ones((5, 5), dtype=np.uint8)
 		mask = cv2.erode(mask, kernel, iterations=1)
 		valid_depths = depthImg[(mask > 0) & (depthImg > 0)]
@@ -84,9 +83,6 @@ class cv4cups(Node):
 	def listener_callback(self, color, depth):
 		colorImg = self.bridge.imgmsg_to_cv2(color, desired_encoding='bgr8') #3 channels for blue, green, and red
 		depthImg = self.bridge.imgmsg_to_cv2(depth, desired_encoding='passthrough') #depth img in mm (16UC1)
-		if colorImg.shape[:2] != depthImg.shape[:2]: # the red mask and depth mask only line up if depth is registered to color
-			self.get_logger().warn(f'color {colorImg.shape[:2]} and depth {depthImg.shape[:2]} sizes differ, is depth_registration on?', throttle_duration_sec=5.0)
-			return
 		hsv = cv2.cvtColor(colorImg, cv2.COLOR_BGR2HSV) # hsv is apparently gods gift to cv so we are using this
 		kernel = np.ones((25, 25), np.uint8) # size determines sensitivity to glare. adjust when testing on real cups
 		red = cv2.inRange(hsv, (0, 90, 75), (20, 255, 255)) # grabs the first range of red with saturation in mind and nearly all brightness levels
@@ -94,7 +90,6 @@ class cv4cups(Node):
 		red_mask = cv2.bitwise_or(red, red2) # red and red, in COMBINATION
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel)
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
-
 		self.depth_cutoff = 0
 		cups, single_cup = find_cups(red_mask, depthImg, self.depth_cutoff)
 		iters = 0
@@ -106,15 +101,19 @@ class cv4cups(Node):
 			cups, single_cup = find_cups(red_mask, depthImg, self.depth_cutoff)
 			iters += 1
 
-		debugImg = cv2.cvtColor(single_cup, cv2.COLOR_GRAY2BGR) # the mask the cup search ended on
 		if cups:
 			point, contour = min(cups, key=lambda c: c[0][0]) # the one cup, or the leftmost if depth adj couldn't get it down to one
+			debugImg = colorImg.copy()
+			cv2.drawContours(debugImg, [contour], -1, (0, 255, 0), 2)
 			debugImg = cv2.circle(debugImg, point, 5, (255, 0, 0), 3)
+		if not cups:
+			debugImg = colorImg.copy()
+			debug_msg = self.bridge.cv2_to_imgmsg(debugImg, encoding='bgr8')
+			self.debug_pub.publish(debug_msg)
+			return # still nothing after 5 tries
 		debug_msg = self.bridge.cv2_to_imgmsg(debugImg, encoding='bgr8')
 		debug_msg.header = color.header # same timestamp and frame as the camera image it came from
 		self.debug_pub.publish(debug_msg) # published every frame, even with no cup, so you can see what the mask is doing
-		if not cups:
-			return # still nothing after 5 tries
 		depth_point = self.get_median_depth_m(depthImg, contour)
 		if depth_point is None:
 			return
