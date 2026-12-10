@@ -49,6 +49,14 @@ class Sequencer(Node):
         self.declare_parameter('dropoff_radius', 0.25)  # Metres from delivery_pose.
         self.declare_parameter('place_target', Parameter.Type.DOUBLE_ARRAY)
         self.declare_parameter('pick_pitch', -45.0)
+        # Arm-target lateral correction in the robot frame (+Y = left).
+        # Previously hard-coded to +0.04 m; default +0.06 m to move the
+        # gripper 2 cm farther left when it consistently misses right.
+        self.declare_parameter('pick_lateral_offset', 0.06)
+        # Height correction relative to the detected block center in base_footprint.
+        # Negative lowers the gripper. Lowered another 0.0508 m (2 inches)
+        # from the previous -0.035 m calibration; tune with care near the floor.
+        self.declare_parameter('pick_vertical_offset', -0.0858)
 
         self.navigation_client = ActionClient(
             self, NavigateToPose, '/navigate')
@@ -275,6 +283,29 @@ class Sequencer(Node):
                 'map', 'base_footprint', Time()).transform.translation
             yaw = math.atan2(block.y - robot.y, block.x - robot.x)
             stand_off = 0.25 - PICKUP_REACH_MARGIN
+            distance_to_block = math.hypot(block.x - robot.x, block.y - robot.y)
+
+            # Avoid planning a pickup waypoint behind the robot when already
+            # closer to the block than the desired stand-off distance.
+            # First try picking from the current pose, using the same IK and
+            # reach checks that determine when to cancel a moving approach.
+            try:
+                self.get_pick_target()
+            except ValueError:
+                pass
+            else:
+                self.block_in_range = True
+                self.publish_feedback(goal_handle,
+                                      'Already within pickup reach; skipping approach navigation')
+                self.state = SequencerState.PICKING_BLOCK
+                return True
+
+            if distance_to_block <= stand_off:
+                raise RuntimeError(
+                    f'Block is only {distance_to_block:.2f} m away, inside the '
+                    f'{stand_off:.2f} m approach stand-off, but IK cannot reach '
+                    'it. Refusing a navigation goal behind the robot. '
+                    'Check lateral offset, detection coordinates and arm reach.')
 
             nav_goal = NavigateToPose.Goal()
             nav_goal.pose.header.frame_id = 'map'
@@ -301,13 +332,31 @@ class Sequencer(Node):
             response = await nav_handle.get_result_async()
             if goal_handle.is_cancel_requested:
                 return False
-            if (response.status != GoalStatus.STATUS_SUCCEEDED and not (
-                    response.status == GoalStatus.STATUS_CANCELED and
-                    self.block_in_range)):
-                raise RuntimeError('Approach navigation failed')
+            # Nav2 can abort at close range even when the block is reachable.
+            # Navigation success alone is NOT permission to pick: only a fresh,
+            # valid arm target that passes IK and spare-reach checks is.
+            if self.state == SequencerState.FAILED:
+                raise RuntimeError('Approach stopped after losing block tracking')
+            try:
+                target = self.get_pick_target()
+            except ValueError as error:
+                raise RuntimeError(
+                    f'Approach navigation ended with status {response.status}; '
+                    f'block is not safely reachable: {error}') from error
 
-            # Navigation arriving does not guarantee that the arm can reach.
-            self.get_pick_target()
+            if response.status == GoalStatus.STATUS_SUCCEEDED:
+                self.get_logger().info('Approach goal reached; block passes arm reach checks')
+            elif response.status == GoalStatus.STATUS_CANCELED and self.block_in_range:
+                self.get_logger().info('Approach canceled because block entered arm reach')
+            elif response.status == GoalStatus.STATUS_ABORTED:
+                self.get_logger().warn(
+                    'Nav2 aborted final approach, but block passes IK and reach '
+                    f'checks (x={target.x:.3f}, y={target.y:.3f}, '
+                    f'z={target.z:.3f}); attempting pickup')
+            else:
+                raise RuntimeError(
+                    f'Approach navigation ended with unexpected status {response.status}')
+
             self.state = SequencerState.PICKING_BLOCK
             return True
         except Exception as error:
@@ -328,6 +377,10 @@ class Sequencer(Node):
             if not self.pick_client.server_is_ready():
                 raise RuntimeError('Pick server is not ready')
             target = self.get_pick_target()
+            self.get_logger().info(
+                f'Pickup arm target (base_footprint): '
+                f'x={target.x:.3f} m, y={target.y:.3f} m, z={target.z:.3f} m; '
+                f'vertical_offset={self.get_parameter("pick_vertical_offset").value:.4f} m')
             self.publish_feedback(goal_handle, 'Picking the block')
             arm_handle = await self.pick_client.send_goal_async(
                 target, feedback_callback=self.pick_feedback_callback)
@@ -473,8 +526,11 @@ class Sequencer(Node):
             raise ValueError('No recent block position available for picking')
         # Use the same calibrated target for the reach check and the pick.
         target = Move.Goal(
-            x=block.point.x, y=block.point.y + 0.04,  # Positive y is robot-left.
-            z=block.point.z - 0.01, roll=0.0,
+            x=block.point.x,
+            y=block.point.y + float(self.get_parameter('pick_lateral_offset').value),
+            # Positive y is robot-left.
+            z=block.point.z + float(self.get_parameter('pick_vertical_offset').value),
+            roll=0.0,
             pitch=float(self.get_parameter('pick_pitch').value))
         try:
             inverse_kinematics(target)
