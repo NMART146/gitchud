@@ -19,22 +19,22 @@ def generate_launch_description():
                           'align_mode':'HW'}.items()
     )
 
-    ik_node = Node(
+    block_node = Node(
         package='node',
         executable='cv4cups',
         name='cv4cups',
         output='screen'
     )
 
-    rqt_node = Node(
-        package='rqt_image_view',
-        executable='rqt_image_view',
-        name='rqt_image_view',
+    rviz_node = Node(
+        package='rviz2',
+        executable='rviz2',
+        name='rviz2',
         output='screen'
     )
 
     return launch.LaunchDescription([
         depth_cam_launch,
-        ik_node,
-        rqt_node
+        block_node,
+        rviz_node
     ])
