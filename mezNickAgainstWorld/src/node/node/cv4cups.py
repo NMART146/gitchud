@@ -3,7 +3,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 import cv2
 import numpy as np
-from rosbot_msgs.msg import ImageCoord
+from rosbot_msgs.msg import ImageCoord, BlockDetection
 from cv_bridge import CvBridge
 from sensor_msgs.msg import Image, CameraInfo
 from message_filters import Subscriber, ApproximateTimeSynchronizer
@@ -59,6 +59,9 @@ class cv4cups(Node):
 		self.depth_sub = Subscriber(self, Image, '/depth_cam/depth/image_raw', qos_profile=qos_profile_sensor_data)
 		self.camera_info_sub = self.create_subscription(CameraInfo, '/depth_cam/color/camera_info', self.camera_info_callback, qos_profile_sensor_data)
 		self.coord_pub = self.create_publisher(ImageCoord, '/imgCoord', 10)
+		# Stamped detection used by the pickup sequencer (in the camera optical frame).
+		self.cup_detection_pub = self.create_publisher(
+			BlockDetection, '/cv4cups/cup_detections', 10)
 		self.debug_pub = self.create_publisher(Image, '/cv4cups/debug_image', 10) # mask + center dot, view in rviz
 		self.sync = ApproximateTimeSynchronizer([self.color_sub, self.depth_sub], queue_size=10, slop=0.08)
 		self.sync.registerCallback(self.listener_callback)
@@ -125,7 +128,17 @@ class cv4cups(Node):
 		coord_msg.x = float(full_point[0])
 		coord_msg.y = float(full_point[1])
 		coord_msg.z = float(full_point[2])
-		self.coord_pub.publish(coord_msg) # coord of cup center in the camera optical frame (transform with tf2 for base_link) in m
+		self.coord_pub.publish(coord_msg) # legacy coordinate topic; keep existing consumers working
+
+		# Reuse the captured camera stamp/frame so the sequencer can transform
+		# cup coordinates to odom/base_footprint using TF2.
+		cup_msg = BlockDetection()
+		cup_msg.header = color.header
+		cup_msg.color = 'red'  # cv4cups currently detects red cups only.
+		cup_msg.position.x = float(full_point[0])
+		cup_msg.position.y = float(full_point[1])
+		cup_msg.position.z = float(full_point[2])
+		self.cup_detection_pub.publish(cup_msg)
 
 	def camera_info_callback(self, msg): # camera geom variables
 		self.fx = msg.k[0]

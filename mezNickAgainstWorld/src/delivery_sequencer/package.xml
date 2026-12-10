@@ -22,7 +22,6 @@
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>rosbot</exec_depend>
   <exec_depend>rosbot_nav</exec_depend>
-  <exec_depend>block_detector</exec_depend>
   <exec_depend>nav_manager</exec_depend>
   <exec_depend>nav2_bt_navigator</exec_depend>
 
@@ -30,6 +29,8 @@
   <test_depend>ament_flake8</test_depend>
   <test_depend>ament_pep257</test_depend>
   <test_depend>python3-pytest</test_depend>
+
+  <exec_depend>node</exec_depend>
 
   <export>
     <build_type>ament_python</build_type>
