@@ -100,9 +100,9 @@ class cv4cups(Node):
 		iters = 0
 		while len(cups) != 1 and iters < 100: # dynamic cutoff IS HERE!!!
 			if len(cups) > 1:
-				self.depth_cutoff -= 50 # too many cups, look closer
+				self.depth_cutoff -= 100 # too many cups, look closer
 			else:
-				self.depth_cutoff += 50 # no cups, look farther
+				self.depth_cutoff += 100 # no cups, look farther
 			cups, single_cup = find_cups(red_mask, depthImg, self.depth_cutoff)
 			iters += 1
 
