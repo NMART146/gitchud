@@ -9,32 +9,15 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 
 def generate_launch_description():
     # Find the location of the package on your computer
-    obcam_pkg_path = get_package_share_directory('orbbec_camera')
 
-    depth_cam_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(obcam_pkg_path, 'launch/dabai_dcw.launch.py')),
-        launch_arguments={'camera_name': 'depth_cam',
-                          'depth_registration': 'true',
-                          'align_mode':'HW'}.items()
-    )
-
-    block_node = Node(
+    cv_node = Node(
         package='node',
         executable='cv4cups',
         name='cv4cups',
         output='screen'
     )
 
-    rviz_node = Node(
-        package='rviz2',
-        executable='rviz2',
-        name='rviz2',
-        output='screen'
-    )
 
     return launch.LaunchDescription([
-        depth_cam_launch,
-        block_node,
-        rviz_node
+        cv_node
     ])
