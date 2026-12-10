@@ -78,7 +78,7 @@ class Sequencer(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.subscriber = self.create_subscription(
-            BlockDetection, '/block_detector/block_detections',
+            BlockDetection, '/cv4cups/cup_detections',
             self.block_callback, 10)
 
         self.block_locations = {
@@ -91,7 +91,7 @@ class Sequencer(Node):
         if color in self.block_locations:
             self.block_locations[color] = msg
             self.get_logger().info(
-                f'Received {color} block at '
+                f'Received {color} cup at '
                 f'({msg.position.x:.2f}, {msg.position.y:.2f}, {msg.position.z:.2f})',
                 throttle_duration_sec=1.0)
             self.navigation_feedback_callback(None)

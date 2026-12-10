@@ -37,9 +37,11 @@ def generate_launch_description():
             PythonLaunchDescriptionSource(
                 os.path.join(arm_dir, 'launch', 'arm_launch.py'))),
 
+        # The sensors launch already starts the Orbbec camera; only start
+        # cv4cups here to avoid duplicate camera drivers.
         Node(
-            package='block_detector', executable='block_detector',
-            name='block_detector', output='screen'),
+            package='node', executable='cv4cups',
+            name='cv4cups', output='screen'),
         Node(
             package='nav_manager', executable='nav_manager',
             name='nav_manager', output='screen'),

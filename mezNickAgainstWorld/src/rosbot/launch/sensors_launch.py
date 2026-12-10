@@ -50,7 +50,8 @@ def generate_launch_description():
     camera_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(camera_pkg_path, 'launch/dabai_dcw.launch.py')),
-            launch_arguments = {"camera_name": "depth_cam", "publish_tf": "true"}.items()
+            launch_arguments = {"camera_name": "depth_cam", "publish_tf": "true",
+                                "depth_registration": "true", "align_mode": "HW"}.items()
     )
 
     laser_filter = launch_ros.actions.Node(
