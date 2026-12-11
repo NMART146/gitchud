@@ -3,7 +3,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 import cv2
 import numpy as np
-from rosbot_msgs.msg import ImageCoord, BlockDetection
+from rosbot_msgs.msg import ImageCoord
 from cv_bridge import CvBridge
 from sensor_msgs.msg import Image, CameraInfo
 from message_filters import Subscriber, ApproximateTimeSynchronizer
@@ -33,15 +33,7 @@ def find_cups(red_mask, depthImg, cutoff): # depth cut + contour search in one s
 	return gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup), single_cup
 
 
-def coord_adjust(point):
-	# point comes from pixel_to_3d, so it's in the camera OPTICAL frame: x right, y down, z forward (NOT base_link)
-	# push the measured front-surface point back by one cup radius along the horizontal line of sight
-	x, y, z = point # pixel_to_3d returns a tuple, which can't be assigned into, so build a new one instead
-	radius = 0.05 # filler value for cup radius in cm
-	angle = np.arctan2(x, z) # horizontal bearing to the cup
-	x_adj = x + radius*np.sin(angle)
-	z_adj = z + radius*np.cos(angle)
-	return x_adj, y, z_adj
+
 
 
 
@@ -54,12 +46,12 @@ class cv4cups(Node):
 		self.fy = None
 		self.cx = None
 		self.cy = None
+		self.tf = np.array([[-0.009,-0.097,0.995,0.256],[-1.0,0.002,-0.009,-0.015],[-0.001,-0.995,-0.097,0.142],[0.0,0.0,0.0,1.0]]) # from camera to base frame (echoed from ros w my scan pose)
 		self.depth_cutoff = 0 # initial depth cutoff in mm, adjusted dynamically per frame mm
 		self.color_sub = Subscriber(self, Image, '/depth_cam/color/image_raw', qos_profile=qos_profile_sensor_data)
 		self.depth_sub = Subscriber(self, Image, '/depth_cam/depth/image_raw', qos_profile=qos_profile_sensor_data)
 		self.camera_info_sub = self.create_subscription(CameraInfo, '/depth_cam/color/camera_info', self.camera_info_callback, qos_profile_sensor_data)
 		self.coord_pub = self.create_publisher(ImageCoord, '/imgCoord', 10)
-		self.cup_detection_pub = self.create_publisher(BlockDetection, '/cv4cups/cup_detections', 10)
 		self.debug_pub = self.create_publisher(Image, '/cv4cups/debug_image', 10) # mask + center dot, view in rviz
 		self.sync = ApproximateTimeSynchronizer([self.color_sub, self.depth_sub], queue_size=10, slop=0.08)
 		self.sync.registerCallback(self.listener_callback)
@@ -80,6 +72,11 @@ class cv4cups(Node):
 		x = (u - self.cx) * z_m / self.fx
 		y = (v - self.cy) * z_m / self.fy
 		return x, y, z_m
+	
+	def coord_adjust(self, point):
+		xyz = np.array([point[0], point[1], point[2], 1.0])
+		xyz = self.tf @ xyz
+		return [xyz[0], xyz[1], xyz[2]]
 
 	def listener_callback(self, color, depth):
 		colorImg = self.bridge.imgmsg_to_cv2(color, desired_encoding='bgr8') #3 channels for blue, green, and red
@@ -111,7 +108,7 @@ class cv4cups(Node):
 			debugImg = colorImg.copy()
 			debug_msg = self.bridge.cv2_to_imgmsg(debugImg, encoding='bgr8')
 			self.debug_pub.publish(debug_msg)
-			return # still nothing after 5 tries
+			return
 		debug_msg = self.bridge.cv2_to_imgmsg(debugImg, encoding='bgr8')
 		debug_msg.header = color.header # same timestamp and frame as the camera image it came from
 		self.debug_pub.publish(debug_msg) # published every frame, even with no cup, so you can see what the mask is doing
@@ -121,22 +118,13 @@ class cv4cups(Node):
 		full_point = self.pixel_to_3d(point[0], point[1], depth_point) # full point in 3d camera optical frame
 		if full_point is None:
 			return
-		full_point = coord_adjust(full_point)
+		full_point = self.coord_adjust(full_point)
 		coord_msg = ImageCoord()
 		coord_msg.x = float(full_point[0])
 		coord_msg.y = float(full_point[1])
 		coord_msg.z = float(full_point[2])
 		self.coord_pub.publish(coord_msg) # legacy coordinate topic; keep existing consumers working
 
-		# Reuse the captured camera stamp/frame so the sequencer can transform
-		# cup coordinates to odom/base_footprint using TF2.
-		cup_msg = BlockDetection()
-		cup_msg.header = color.header
-		cup_msg.color = 'red'  # cv4cups currently detects red cups only.
-		cup_msg.position.x = float(full_point[0])
-		cup_msg.position.y = float(full_point[1])
-		cup_msg.position.z = float(full_point[2])
-		self.cup_detection_pub.publish(cup_msg)
 
 	def camera_info_callback(self, msg): # camera geom variables
 		self.fx = msg.k[0]

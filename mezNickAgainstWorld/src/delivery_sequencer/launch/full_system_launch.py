@@ -13,7 +13,6 @@ def generate_launch_description():
     rosbot_dir = get_package_share_directory('rosbot')
     nav_dir = get_package_share_directory('rosbot_nav')
     arm_dir = get_package_share_directory('rosbot_arm')
-    cv_dir = get_package_share_directory('node')
 
     
     map_arg = DeclareLaunchArgument(
@@ -27,11 +26,6 @@ def generate_launch_description():
         PythonLaunchDescriptionSource(
             os.path.join(rosbot_dir, 'launch', 'sensors_launch.py')),
         launch_arguments={'launch_rviz': 'false'}.items())
-    cv_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(cv_dir, 'launch', 'cv_launch.py')
-        )
-    )
     nav_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(nav_dir, 'launch', 'bringup_launch.py')),
@@ -65,7 +59,6 @@ def generate_launch_description():
         sensors_launch,
         nav_launch,
         arm_launch,
-        cv_launch,
         cv_node,
         nav_node,
         delivery_node,
