@@ -16,6 +16,7 @@ from rosbot_msgs.action import FindAndPick, Move
 from rosbot_msgs.msg import BlockDetection
 from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformListener, TransformException
+from rosbot_msgs.msg import JointControl
 
 
 PICKUP_REACH_MARGIN = 0.03  # Metres of spare forward reach before stopping.
@@ -80,7 +81,7 @@ class Sequencer(Node):
         self.subscriber = self.create_subscription(
             BlockDetection, '/cv4cups/cup_detections',
             self.block_callback, 10)
-
+        self.create_publisher(JointControl, '/joint_control', 10)
         self.block_locations = {
             'red': None,
             'green': None,
@@ -254,6 +255,9 @@ class Sequencer(Node):
         self.target_color = goal_handle.request.block_color.lower()
         self.block_in_range = False
         self.approach_block = None
+        pose = JointControl()
+        pose = [500, 300, 200, 700, 500, 500]
+        self.publish(pose)
         try:
             if goal_handle.is_cancel_requested:
                 return False

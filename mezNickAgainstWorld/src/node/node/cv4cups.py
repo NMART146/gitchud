@@ -24,7 +24,7 @@ def gaussianLaplacianEulerianPointRelocationProgramForAmerica(single_cup):
 			cx = int(M["m10"] / M["m00"])
 			cy = int(M["m01"] / M["m00"])
 			results.append(((cx, cy), contour))
-	return results # Returns a list of ((cx, cy), contour) tuples -- a LIST, possibly empty, not a single (point, contour)
+	return results # returns a list of ((cx, cy), contour)
 
 
 def find_cups(red_mask, depthImg, cutoff): # depth cut + contour search in one step so the retry loop stays short
@@ -59,9 +59,7 @@ class cv4cups(Node):
 		self.depth_sub = Subscriber(self, Image, '/depth_cam/depth/image_raw', qos_profile=qos_profile_sensor_data)
 		self.camera_info_sub = self.create_subscription(CameraInfo, '/depth_cam/color/camera_info', self.camera_info_callback, qos_profile_sensor_data)
 		self.coord_pub = self.create_publisher(ImageCoord, '/imgCoord', 10)
-		# Stamped detection used by the pickup sequencer (in the camera optical frame).
-		self.cup_detection_pub = self.create_publisher(
-			BlockDetection, '/cv4cups/cup_detections', 10)
+		self.cup_detection_pub = self.create_publisher(BlockDetection, '/cv4cups/cup_detections', 10)
 		self.debug_pub = self.create_publisher(Image, '/cv4cups/debug_image', 10) # mask + center dot, view in rviz
 		self.sync = ApproximateTimeSynchronizer([self.color_sub, self.depth_sub], queue_size=10, slop=0.08)
 		self.sync.registerCallback(self.listener_callback)
@@ -88,8 +86,8 @@ class cv4cups(Node):
 		depthImg = self.bridge.imgmsg_to_cv2(depth, desired_encoding='passthrough') #depth img in mm (16UC1)
 		hsv = cv2.cvtColor(colorImg, cv2.COLOR_BGR2HSV) # hsv is apparently gods gift to cv so we are using this
 		kernel = np.ones((25, 25), np.uint8) # size determines sensitivity to glare. adjust when testing on real cups
-		red = cv2.inRange(hsv, (0, 90, 75), (20, 255, 255)) # grabs the first range of red with saturation in mind and nearly all brightness levels
-		red2 = cv2.inRange(hsv, (150, 90, 75), (180, 255, 255)) # grabs second range of red with same constraints
+		red = cv2.inRange(hsv, (0, 50, 50), (20, 255, 255)) # grabs the first range of red with saturation in mind and nearly all brightness levels
+		red2 = cv2.inRange(hsv, (150, 50, 50), (180, 255, 255)) # grabs second range of red with same constraints
 		red_mask = cv2.bitwise_or(red, red2) # red and red, in COMBINATION
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel)
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
@@ -98,9 +96,9 @@ class cv4cups(Node):
 		iters = 0
 		while len(cups) != 1 and iters < 100: # dynamic cutoff IS HERE!!!
 			if len(cups) > 1:
-				self.depth_cutoff -= 100 # too many cups, look closer
+				self.depth_cutoff -= 150 # too many cups, look closer
 			else:
-				self.depth_cutoff += 100 # no cups, look farther
+				self.depth_cutoff += 150 # no cups, look farther
 			cups, single_cup = find_cups(red_mask, depthImg, self.depth_cutoff)
 			iters += 1
 
