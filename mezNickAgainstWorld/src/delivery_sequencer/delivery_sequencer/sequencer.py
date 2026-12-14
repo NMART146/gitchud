@@ -308,8 +308,26 @@ class Sequencer(Node):
             clearance = float(self.get_parameter('cup_min_center_clearance').value)
             if not (math.isfinite(stage_distance) and stage_distance > clearance > 0.0):
                 raise ValueError('cup_estimate_standoff must exceed cup_min_center_clearance > 0')
+            # A visible, recently detected cup does not need an additional
+            # estimate-only Nav2 goal. The next phase computes a separate
+            # collision-aware approach waypoint from its measured location.
+            # This avoids an unnecessary (and possibly lethal-costmap) staging
+            # waypoint when the cup is already visible from the current pose.
+            visible = self.get_block_position('map')
+            if visible is not None:
+                self.get_logger().info(
+                    f'Cup visible near map ({visible.point.x:.2f}, '
+                    f'{visible.point.y:.2f}); skipping estimate-only navigation')
+                self.block_found = True
+                self.state = SequencerState.MOVING_TO_BLOCK_IN_SIGHT
+                self.publish_feedback(goal_handle,
+                    'Matching cup already visible; proceeding to measured stand-off')
+                return True
             if distance <= stage_distance:
                 # Already at the staging distance; don't drive into the cup.
+                self.get_logger().info(
+                    f'Cup estimate distance {distance:.2f} m is within '
+                    f'{stage_distance:.2f} m staging radius; no base movement requested yet')
                 self.publish_feedback(goal_handle,
                                       'Inside cup staging distance; waiting for detection')
                 if await self._wait_for_cup_detection(goal_handle):
@@ -326,9 +344,12 @@ class Sequencer(Node):
             nav_goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
             nav_goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
             self.get_logger().info(
-                f'Cup staging waypoint ({nav_goal.pose.pose.position.x:.2f}, '
-                f'{nav_goal.pose.pose.position.y:.2f}); never navigating to cup center '
-                f'({estimated_x:.2f}, {estimated_y:.2f})')
+                f'Cup staging: robot=({rx:.2f},{ry:.2f}), '
+                f'cup estimate=({estimated_x:.2f},{estimated_y:.2f}), '
+                f'distance={distance:.2f} m, waypoint='
+                f'({nav_goal.pose.pose.position.x:.2f},'
+                f'{nav_goal.pose.pose.position.y:.2f}), '
+                f'stand-off={stage_distance:.2f} m')
             self._start_navigation_progress()
             nav_handler = await self.navigation_client.send_goal_async(
                 nav_goal,
@@ -448,6 +469,11 @@ class Sequencer(Node):
             nav_goal.pose.pose.position.y = block.y - stand_off * math.sin(yaw)
             nav_goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
             nav_goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
+            self.get_logger().info(
+                f'Final cup approach: base-to-cup={distance_to_block:.2f} m; '
+                f'goal=({nav_goal.pose.pose.position.x:.2f}, '
+                f'{nav_goal.pose.pose.position.y:.2f}), '
+                f'cup stand-off={stand_off:.2f} m')
             # Plan once: replanning this short approach can create a large loop.
             nav_goal.behavior_tree = os.path.join(
                 get_package_share_directory('delivery_sequencer'),

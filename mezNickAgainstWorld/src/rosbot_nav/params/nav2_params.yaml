@@ -139,7 +139,7 @@ controller_server:
       movement_time_allowance: 5.0
     goal_checker:
       plugin: "nav2_controller::SimpleGoalChecker"
-      xy_goal_tolerance: 0.05  # Avoid declaring arrival 25 cm short of a pickup.
+      xy_goal_tolerance: 0.10  # General Nav2 goal; sequencer independently verifies cup and drop-off distance.
       yaw_goal_tolerance: 3.1416
       stateful: True
     FollowPath:

@@ -50,6 +50,9 @@ def generate_launch_description():
             'map': LaunchConfiguration('map'),
             'params_file': portable_nav_params,
             'use_sim_time': 'false',
+            # Run Nav2 as separate processes to make the velocity chain
+            # unambiguous and lifecycle failures visible in launch logs.
+            'use_composition': 'false',
             'log_level': 'info',
         }.items())
     arm_launch = IncludeLaunchDescription(
