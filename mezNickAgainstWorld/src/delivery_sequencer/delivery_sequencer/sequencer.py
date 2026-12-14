@@ -13,13 +13,15 @@ from rclpy.parameter import Parameter
 from rclpy.time import Time
 from rosbot_arm.ik_node import inverse_kinematics
 from rosbot_msgs.action import FindAndPick, Move
-from rosbot_msgs.msg import BlockDetection
+from rosbot_msgs.msg import ImageCoord
 from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformListener, TransformException
 from rosbot_msgs.msg import JointControl
 
 
 PICKUP_REACH_MARGIN = 0.03  # Metres of spare forward reach before stopping.
+DETECTION_MAX_AGE = 1.0  # Seconds a sighting counts as fresh.
+TRACKING_MAX_AGE = 5.0  # Seconds it may be reused while approaching/picking.
 
 
 class SequencerState(Enum):
@@ -37,27 +39,26 @@ class Sequencer(Node):
     def __init__(self):
         super().__init__('sequencer')
         self.state = SequencerState.WAITING_FOR_INPUT
-        self.detection = None
+        self.detection = None  # Last cup position, a PointStamped in odom.
         self.navigation_goal = None
         self.arm_goal = None
         self.delivery_goal = None
         self.target_color = None
         self.block_found = False
         self.block_in_range = False
-        self.approach_block = None
+        # ImageCoord has no header or color, so both are configured here.
+        self.declare_parameter('detection_frame', 'base_link')  # x, y, z in metres.
+        self.declare_parameter('detection_color', 'red')  # What the detector finds.
         # Required for place/both: map [x, y, yaw] and arm [x, y, z, roll, pitch].
         self.declare_parameter('delivery_pose', Parameter.Type.DOUBLE_ARRAY)
         self.declare_parameter('dropoff_radius', 0.25)  # Metres from delivery_pose.
         self.declare_parameter('place_target', Parameter.Type.DOUBLE_ARRAY)
         self.declare_parameter('pick_pitch', -45.0)
-        # Arm-target lateral correction in the robot frame (+Y = left).
-        # Previously hard-coded to +0.04 m; default +0.06 m to move the
-        # gripper 2 cm farther left when it consistently misses right.
-        self.declare_parameter('pick_lateral_offset', 0.06)
-        # Height correction relative to the detected block center in base_footprint.
-        # Negative lowers the gripper. Lowered another 0.0508 m (2 inches)
-        # from the previous -0.035 m calibration; tune with care near the floor.
-        self.declare_parameter('pick_vertical_offset', -0.0858)
+        # Arm-target corrections in base_link (+Y = left, negative Z lowers).
+        # Zero since the detector already reports base_link coordinates;
+        # tune only if the arm consistently misses.
+        self.declare_parameter('pick_lateral_offset', 0.0)
+        self.declare_parameter('pick_vertical_offset', 0.0)
 
         self.navigation_client = ActionClient(
             self, NavigateToPose, '/navigate')
@@ -79,23 +80,41 @@ class Sequencer(Node):
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self.subscriber = self.create_subscription(
-            BlockDetection, '/cv4cups/cup_detections',
+            ImageCoord, '/imgCoord',
             self.block_callback, 10)
-        self.create_publisher(JointControl, '/joint_control', 10)
-        self.block_locations = {
-            'red': None,
-            'green': None,
-            'blue': None,
-        }
+        self.joint_publisher = self.create_publisher(JointControl, '/joint_control', 10)
+
     def block_callback(self, msg):
-        color = msg.color.lower()
-        if color in self.block_locations:
-            self.block_locations[color] = msg
-            self.get_logger().info(
-                f'Received {color} cup at '
-                f'({msg.position.x:.2f}, {msg.position.y:.2f}, {msg.position.z:.2f})',
-                throttle_duration_sec=1.0)
-            self.navigation_feedback_callback(None)
+        values = (msg.x, msg.y, msg.z)
+        if not all(math.isfinite(v) for v in values) or values == (0.0, 0.0, 0.0):
+            return  # Not a usable measurement.
+
+        point = PointStamped()
+        point.header.frame_id = self.get_parameter('detection_frame').value
+        point.point.x, point.point.y, point.point.z = values
+        try:
+            # With no capture stamp, use the latest transform and anchor the
+            # cup in odom right away, so it stays put as the robot moves.
+            transform = self.tf_buffer.lookup_transform(
+                'odom', point.header.frame_id, Time())
+            point = do_transform_point(point, transform)
+        except TransformException as error:
+            self.get_logger().warn(f'Waiting for block TF: {error}',
+                                   throttle_duration_sec=5.0)
+            return
+        point.header.stamp = self.get_clock().now().to_msg()  # Time received.
+        self.detection = point
+        self.get_logger().info(
+            f'Received cup at ({msg.x:.2f}, {msg.y:.2f}, {msg.z:.2f})',
+            throttle_duration_sec=1.0)
+        self.navigation_feedback_callback(None)
+
+    def detection_age(self):
+        """Seconds since the last usable sighting, or infinity if none."""
+        if self.detection is None:
+            return math.inf
+        stamp = Time.from_msg(self.detection.header.stamp)
+        return (self.get_clock().now() - stamp).nanoseconds / 1e9
 
     def goal_callback(self, request):
         if (self.navigation_goal is not None or self.arm_goal is not None or
@@ -110,15 +129,18 @@ class Sequencer(Node):
             return GoalResponse.REJECT
         color = request.block_color.lower()
         if mode != 'place':
-            if (color not in self.block_locations or
-                    not all(math.isfinite(v) for v in (
-                        request.estimated_x, request.estimated_y))):
+            supported = self.get_parameter('detection_color').value.lower()
+            if color != supported:
+                self.get_logger().warn(
+                    f"Rejecting goal: detector only finds {supported} cups, got '{color}'")
+                return GoalResponse.REJECT
+            if not all(math.isfinite(v) for v in (
+                    request.estimated_x, request.estimated_y)):
                 return GoalResponse.REJECT
 
         self.target_color = color if mode != 'place' else None
-        self.block_locations = {color: None for color in self.block_locations}
+        self.detection = None
         self.block_found = False
-        self.approach_block = None
         self.delivery_goal = None
         self.state = (SequencerState.MOVING_TO_PLACE_POSITION if mode == 'place'
                       else SequencerState.MOVING_TO_BLOCK_ESTIMATE)
@@ -193,6 +215,13 @@ class Sequencer(Node):
             self.delivery_goal = None
         return result
 
+    def move_to_scan_pose(self):
+        # TODO: publish the scan pose (likely [500, 300, 200, 700, 500, 500])
+        # on self.joint_publisher and wait for the arm to settle. Needs the
+        # field names in JointControl.msg. The detector's camera transform is
+        # only valid in that pose.
+        pass
+
     async def move_to_block_estimate(self, goal_handle):
         # Stop estimate navigation when a recent matching block is detected.
         self.delivery_goal = goal_handle
@@ -207,6 +236,7 @@ class Sequencer(Node):
                 return False
             if not self.navigation_client.server_is_ready():
                 raise RuntimeError('Navigation server is not ready')
+            self.move_to_scan_pose()
             self.publish_feedback(goal_handle, 'Moving toward the pickup estimate')
 
             nav_goal = NavigateToPose.Goal()
@@ -254,34 +284,19 @@ class Sequencer(Node):
         self.state = SequencerState.MOVING_TO_BLOCK_IN_SIGHT
         self.target_color = goal_handle.request.block_color.lower()
         self.block_in_range = False
-        self.approach_block = None
-        pose = JointControl()
-        pose = [500, 300, 200, 700, 500, 500]
-        self.publish(pose)
         try:
             if goal_handle.is_cancel_requested:
                 return False
             if not self.navigation_client.server_is_ready():
                 raise RuntimeError('Navigation server is not ready')
+            self.move_to_scan_pose()
 
-            color = goal_handle.request.block_color.lower()
-            detection = self.block_locations.get(color)
-            if detection is None:
-                raise RuntimeError(f'No {color} block detection available')
-            image_time = Time.from_msg(detection.header.stamp)
-            age = (self.get_clock().now() - image_time).nanoseconds / 1e9
-            if not 0.0 <= age <= 1.0:
-                raise RuntimeError('Block detection is stale')
-
-            point = PointStamped()
-            point.header, point.point = detection.header, detection.position
-            transform = self.tf_buffer.lookup_transform(
-                'map', detection.header.frame_id, image_time)
-            block = do_transform_point(point, transform).point
-            if not all(math.isfinite(v) for v in (block.x, block.y, block.z)):
-                raise RuntimeError('Block position is invalid')
-            if self.get_block_position('odom') is None:
-                raise RuntimeError('Cannot track the detected block in odom')
+            if not 0.0 <= self.detection_age() <= DETECTION_MAX_AGE:
+                raise RuntimeError('Block detection is missing or stale')
+            block_in_map = self.get_block_position('map')
+            if block_in_map is None:
+                raise RuntimeError('Cannot locate the detected block in map')
+            block = block_in_map.point
 
             robot = self.tf_buffer.lookup_transform(
                 'map', 'base_footprint', Time()).transform.translation
@@ -382,7 +397,7 @@ class Sequencer(Node):
                 raise RuntimeError('Pick server is not ready')
             target = self.get_pick_target()
             self.get_logger().info(
-                f'Pickup arm target (base_footprint): '
+                f'Pickup arm target (base_link): '
                 f'x={target.x:.3f} m, y={target.y:.3f} m, z={target.z:.3f} m; '
                 f'vertical_offset={self.get_parameter("pick_vertical_offset").value:.4f} m')
             self.publish_feedback(goal_handle, 'Picking the block')
@@ -525,7 +540,7 @@ class Sequencer(Node):
             self.arm_goal = None
 
     def get_pick_target(self):
-        block = self.get_block_position('base_footprint')
+        block = self.get_block_position('base_link')
         if block is None:
             raise ValueError('No recent block position available for picking')
         # Use the same calibrated target for the reach check and the pick.
@@ -540,7 +555,7 @@ class Sequencer(Node):
             inverse_kinematics(target)
         except ValueError as error:
             raise ValueError(
-                f'{error} Block target in base_footprint: '
+                f'{error} Block target in base_link: '
                 f'x={target.x:.3f}, y={target.y:.3f}, z={target.z:.3f}, '
                 f'pitch={target.pitch:.1f}') from error
         # Check the spare reach, then send the arm the measured block position.
@@ -553,47 +568,17 @@ class Sequencer(Node):
         return target
 
     def get_block_position(self, target_frame):
-        detection = self.block_locations.get(self.target_color)
         tracking = self.state in (SequencerState.MOVING_TO_BLOCK_IN_SIGHT,
                                   SequencerState.PICKING_BLOCK)
+        max_age = TRACKING_MAX_AGE if tracking else DETECTION_MAX_AGE
+        if not 0.0 <= self.detection_age() <= max_age:
+            return None
         try:
-            now = self.get_clock().now()
-            fresh = (detection is not None and
-                     detection.color.lower() == self.target_color and
-                     0.0 <= (now - Time.from_msg(detection.header.stamp)).nanoseconds / 1e9 <= 1.0)
-            if fresh:
-                point = PointStamped()
-                point.header, point.point = detection.header, detection.position
-                image_time = Time.from_msg(detection.header.stamp)
-                if tracking:
-                    # Save a stationary point; never reuse old camera-relative XYZ.
-                    try:
-                        transform = self.tf_buffer.lookup_transform(
-                            'odom', detection.header.frame_id, image_time)
-                        point = do_transform_point(point, transform)
-                        if not all(math.isfinite(v) for v in (
-                                point.point.x, point.point.y, point.point.z)):
-                            return None
-                        point.header.stamp = detection.header.stamp
-                        self.approach_block = point
-                    except TransformException:
-                        if self.approach_block is None:
-                            raise
-            elif tracking and self.approach_block is not None:
-                point = self.approach_block
-            else:
-                return None
-
-            # During pickup, account for movement since the camera observation.
-            if tracking:
-                point = self.approach_block
-                age = (now - Time.from_msg(point.header.stamp)).nanoseconds / 1e9
-                if not 0.0 <= age <= 5.0:
-                    return None
-                image_time = Time()
+            # The saved point is in odom, so the latest transform accounts
+            # for any movement since the cup was seen.
             transform = self.tf_buffer.lookup_transform(
-                target_frame, point.header.frame_id, image_time)
-            transformed = do_transform_point(point, transform)
+                target_frame, self.detection.header.frame_id, Time())
+            transformed = do_transform_point(self.detection, transform)
             if not all(math.isfinite(v) for v in (
                     transformed.point.x, transformed.point.y, transformed.point.z)):
                 return None
@@ -620,7 +605,7 @@ class Sequencer(Node):
                 self.get_pick_target()
             except ValueError as error:
                 self.get_logger().warn(str(error), throttle_duration_sec=2.0)
-                if self.get_block_position('base_footprint') is None:
+                if self.get_block_position('base_link') is None:
                     self.state = SequencerState.FAILED
                     self.publish_feedback(
                         self.delivery_goal, 'Lost block position; stopping approach')
@@ -636,12 +621,7 @@ class Sequencer(Node):
                 self.block_found):
             return
 
-        detection = self.block_locations.get(self.target_color)
-        if detection is None:
-            return
-        age = (self.get_clock().now() -
-               Time.from_msg(detection.header.stamp)).nanoseconds / 1e9
-        if not 0.0 <= age <= 1.0:
+        if not 0.0 <= self.detection_age() <= DETECTION_MAX_AGE:
             return
 
         self.navigation_goal.cancel_goal_async()

@@ -76,6 +76,10 @@ class cv4cups(Node):
 	def coord_adjust(self, point):
 		xyz = np.array([point[0], point[1], point[2], 1.0])
 		xyz = self.tf @ xyz
+		cup_rad = 0.037 #radius in meters
+		angle = np.arctan2(xyz[1], xyz[0]) # angle from base to cup
+		xyz[0] += cup_rad * np.cos(angle) # adj x for cup rad
+		xyz[1] += cup_rad * np.sin(angle) # adj y for cup rad
 		return [xyz[0], xyz[1], xyz[2]]
 
 	def listener_callback(self, color, depth):
