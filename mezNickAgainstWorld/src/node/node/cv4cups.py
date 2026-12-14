@@ -46,7 +46,7 @@ class cv4cups(Node):
 		self.fy = None
 		self.cx = None
 		self.cy = None
-		self.tf = np.array([[-0.009,-0.097,0.995,0.256],[-1.0,0.002,-0.009,-0.015],[-0.001,-0.995,-0.097,0.142],[0.0,0.0,0.0,1.0]]) # from camera to base frame (echoed from ros w my scan pose)
+		self.tf = np.array([[0.142,-0.396,0.907,0.143],[-0.99,-0.054,0.131,0.004],[-0.003,-0.917,-0.399,0.424],[0.0,0.0,0.0,1.0]]) # from camera to base frame (echoed from ros w my scan pose)
 		self.depth_cutoff = 0 # initial depth cutoff in mm, adjusted dynamically per frame mm
 		self.color_sub = Subscriber(self, Image, '/depth_cam/color/image_raw', qos_profile=qos_profile_sensor_data)
 		self.depth_sub = Subscriber(self, Image, '/depth_cam/depth/image_raw', qos_profile=qos_profile_sensor_data)
