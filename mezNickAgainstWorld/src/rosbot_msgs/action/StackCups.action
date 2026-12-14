@@ -1,0 +1,10 @@
+# Start one three-cup stacking routine.
+bool start
+---
+bool succeeded
+bool error_occured
+string status_msg
+---
+int32 cup_index
+string stage
+string status_msg

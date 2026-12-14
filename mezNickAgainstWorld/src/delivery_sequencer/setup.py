@@ -15,6 +15,7 @@ setup(
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.py')),
         (os.path.join('share', package_name, 'behavior_trees'), glob('behavior_trees/*.xml')),
+        (os.path.join('share', package_name, 'config'), glob('config/*.yaml')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -29,7 +30,8 @@ setup(
     },
     entry_points={
         'console_scripts': [
-            'sequencer = delivery_sequencer.sequencer:main'
+            'sequencer = delivery_sequencer.sequencer:main',
+            'manager_node = delivery_sequencer.manager_node:main'
         ],
     },
 )

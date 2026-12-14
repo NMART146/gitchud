@@ -14,7 +14,7 @@ sudo apt install \
 ```
 
 ```bash
-cd ~/ros2_cv_ws
+cd "$(pwd)"  # Run from your chosen workspace root
 
 source /opt/ros/humble/setup.bash
 
@@ -31,7 +31,7 @@ Open three WSL terminals.
 source /opt/ros/humble/setup.bash
 
 ros2 bag play \
-    ~/megn441dev/block_detector/test_data/rgbd_test_5sec \
+    src/block_detector/test_data/rgbd_test_5sec \
     --loop
 ```
 
@@ -39,7 +39,7 @@ ros2 bag play \
 
 ```bash
 source /opt/ros/humble/setup.bash
-source ~/ros2_cv_ws/install/setup.bash
+source install/setup.bash
 
 ros2 run block_detector block_detector
 ```
@@ -48,7 +48,7 @@ ros2 run block_detector block_detector
 
 ```bash
 source /opt/ros/humble/setup.bash
-source ~/ros2_cv_ws/install/setup.bash
+source install/setup.bash
 
 ros2 run rqt_image_view rqt_image_view
 ```
@@ -82,7 +82,7 @@ ros2 launch orbbec_camera dabai_dcw.launch.py \
 ```zsh
 source /opt/ros/humble/setup.zsh
 
-source ~/ros2_cv_ws/install/local_setup.zsh
+source install/local_setup.zsh
 
 ros2 run block_detector block_detector
 ```

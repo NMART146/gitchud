@@ -1,4 +1,4 @@
-from ament_index_python.packages import get_package_share_directory, get_package_prefix, PackageNotFoundError
+from ament_index_python.packages import get_package_share_directory, PackageNotFoundError
 import launch
 import launch_ros.actions
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
@@ -18,16 +18,9 @@ def generate_launch_description():
             '~/third_party/orbbec_ws/install/local_setup.zsh (or .bash) '
             'after sourcing ROS Humble.'
         ) from exc
-    # Reject stale Orbbec installs from the lab workspace or ~/ros2_ws.
-    camera_prefix = os.path.realpath(get_package_prefix('orbbec_camera'))
-    desired_prefix = os.path.realpath(os.path.expanduser('~/third_party/orbbec_ws/install'))
-    if not (camera_prefix == desired_prefix or camera_prefix.startswith(desired_prefix + os.sep)):
-        raise RuntimeError(
-            f'orbbec_camera resolves to {camera_prefix}, not {desired_prefix}. '
-            'Source /opt/ros/humble first, then the third-party Orbbec '
-            'overlay, and finally the lab workspace. Remove old Orbbec '
-            'build/install artifacts from the lab workspace if needed.'
-        )
+    # ROS2 package discovery finds Orbbec in any sourced overlay.
+    # Keep the Orbbec source in ~/third_party/orbbec_ws/src and source its
+    # installed overlay before this workspace; do not pin an install prefix.
     rosbot_pkg_path = get_package_share_directory('rosbot')
     laser_filters_config = os.path.join(rosbot_pkg_path, 'config/lidar_filters_config_a1.yaml')
 
@@ -74,11 +67,13 @@ def generate_launch_description():
         executable='rviz2',
         output='screen',
         arguments=[
-            "-d", os.path.expanduser('~/b7_ws/rviz_config.rviz')
+            '-d', LaunchConfiguration('rviz_config')
         ]
     )
     return launch.LaunchDescription([
         DeclareLaunchArgument('launch_rviz', default_value='true'),
+        DeclareLaunchArgument('rviz_config', default_value=os.path.join(
+            get_package_share_directory('rosbot_nav'), 'rviz', 'nav2_default_view.rviz')), 
         lidar,
         laser_filter,
         camera_launch,

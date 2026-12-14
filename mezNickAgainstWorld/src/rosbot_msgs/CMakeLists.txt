@@ -23,6 +23,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "srv/GetJointAngle.srv"
   "action/Move.action"
   "action/FindAndPick.action"
+  "action/StackCups.action"
   DEPENDENCIES geometry_msgs std_msgs
 )
 

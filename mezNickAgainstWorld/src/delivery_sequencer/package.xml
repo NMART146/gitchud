@@ -8,6 +8,7 @@
   <license>TODO: License declaration</license>
 
   <depend>rclpy</depend>
+  <depend>rcl_interfaces</depend>
   <depend>rosbot_msgs</depend>
   <depend>nav2_msgs</depend>
   <depend>action_msgs</depend>

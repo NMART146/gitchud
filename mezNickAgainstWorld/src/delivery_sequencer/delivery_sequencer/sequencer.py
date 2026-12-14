@@ -16,7 +16,6 @@ from rosbot_msgs.action import FindAndPick, Move
 from rosbot_msgs.msg import BlockDetection
 from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformListener, TransformException
-from rosbot_msgs.msg import JointControl
 
 
 PICKUP_REACH_MARGIN = 0.03  # Metres of spare forward reach before stopping.
@@ -58,6 +57,8 @@ class Sequencer(Node):
         # Negative lowers the gripper. Lowered another 0.0508 m (2 inches)
         # from the previous -0.035 m calibration; tune with care near the floor.
         self.declare_parameter('pick_vertical_offset', -0.0858)
+        # Distance to the estimated cup center when planning the final approach.
+        self.declare_parameter('cup_approach_standoff', 0.32)
 
         self.navigation_client = ActionClient(
             self, NavigateToPose, '/navigate')
@@ -81,7 +82,6 @@ class Sequencer(Node):
         self.subscriber = self.create_subscription(
             BlockDetection, '/cv4cups/cup_detections',
             self.block_callback, 10)
-        self.create_publisher(JointControl, '/joint_control', 10)
         self.block_locations = {
             'red': None,
             'green': None,
@@ -255,9 +255,9 @@ class Sequencer(Node):
         self.target_color = goal_handle.request.block_color.lower()
         self.block_in_range = False
         self.approach_block = None
-        pose = JointControl()
-        pose = [500, 300, 200, 700, 500, 500]
-        self.publish(pose)
+        # Do not publish a raw arm pose here. The previous self.publish(pose)
+        # called a nonexistent method (and pose was a Python list), aborting
+        # FindAndPick before the final approach even started.
         try:
             if goal_handle.is_cancel_requested:
                 return False
@@ -286,7 +286,9 @@ class Sequencer(Node):
             robot = self.tf_buffer.lookup_transform(
                 'map', 'base_footprint', Time()).transform.translation
             yaw = math.atan2(block.y - robot.y, block.x - robot.x)
-            stand_off = 0.25 - PICKUP_REACH_MARGIN
+            stand_off = float(self.get_parameter('cup_approach_standoff').value)
+            if not math.isfinite(stand_off) or stand_off <= 0.0:
+                raise ValueError('cup_approach_standoff must be positive and finite')
             distance_to_block = math.hypot(block.x - robot.x, block.y - robot.y)
 
             # Avoid planning a pickup waypoint behind the robot when already

@@ -3,7 +3,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 import cv2
 import numpy as np
-from rosbot_msgs.msg import ImageCoord
+from rosbot_msgs.msg import ImageCoord, BlockDetection
 from cv_bridge import CvBridge
 from sensor_msgs.msg import Image, CameraInfo
 from message_filters import Subscriber, ApproximateTimeSynchronizer
@@ -52,6 +52,7 @@ class cv4cups(Node):
 		self.depth_sub = Subscriber(self, Image, '/depth_cam/depth/image_raw', qos_profile=qos_profile_sensor_data)
 		self.camera_info_sub = self.create_subscription(CameraInfo, '/depth_cam/color/camera_info', self.camera_info_callback, qos_profile_sensor_data)
 		self.coord_pub = self.create_publisher(ImageCoord, '/imgCoord', 10)
+		self.cup_pub = self.create_publisher(BlockDetection, '/cv4cups/cup_detections', 10)
 		self.debug_pub = self.create_publisher(Image, '/cv4cups/debug_image', 10) # mask + center dot, view in rviz
 		self.sync = ApproximateTimeSynchronizer([self.color_sub, self.depth_sub], queue_size=10, slop=0.08)
 		self.sync.registerCallback(self.listener_callback)
@@ -118,6 +119,22 @@ class cv4cups(Node):
 		full_point = self.pixel_to_3d(point[0], point[1], depth_point) # full point in 3d camera optical frame
 		if full_point is None:
 			return
+		# Publish 3D cup-center estimate in the actual camera optical frame.
+		# The sequencer applies TF from this frame to map/odom/base_footprint.
+		# Keep the older, manually transformed /imgCoord feed separately.
+		# Assume 5 cm from visible surface to center along the camera ray.
+		center_depth_m = depth_point + 0.05
+		cup_point = self.pixel_to_3d(point[0], point[1], center_depth_m)
+		if not color.header.frame_id or cup_point is None:
+			self.get_logger().warn('Missing camera optical frame; cannot publish cup detection')
+			return
+		msg = BlockDetection()
+		msg.header = color.header
+		msg.color = 'red'
+		msg.position.x = float(cup_point[0])
+		msg.position.y = float(cup_point[1])
+		msg.position.z = float(cup_point[2])
+		self.cup_pub.publish(msg)
 		full_point = self.coord_adjust(full_point)
 		coord_msg = ImageCoord()
 		coord_msg.x = float(full_point[0])

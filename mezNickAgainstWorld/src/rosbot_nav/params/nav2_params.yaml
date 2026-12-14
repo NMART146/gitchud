@@ -55,7 +55,11 @@ bt_navigator:
     bt_loop_duration: 10
     default_server_timeout: 20
     wait_for_service_timeout: 1000
-    default_nav_to_pose_bt_xml: "/home/ubuntu/l4b3_ws/src/rosbot_nav/backup_recovery.xml"
+    # This key MUST exist so RewrittenYaml can replace it with the installed
+    # rosbot_nav/backup_recovery.xml. The supplied tree avoids spin-in-place.
+    default_nav_to_pose_bt_xml: ''
+    # BT path is injected by delivery_sequencer/full_system_launch.py.
+    # Standalone Nav2 launch uses its default behavior tree.
     # 'default_nav_through_poses_bt_xml' and 'default_nav_to_pose_bt_xml' are use defaults:
     # nav2_bt_navigator/navigate_to_pose_w_replanning_and_recovery.xml
     # nav2_bt_navigator/navigate_through_poses_w_replanning_and_recovery.xml
