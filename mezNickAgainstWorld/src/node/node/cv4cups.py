@@ -3,7 +3,7 @@ from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 import cv2
 import numpy as np
-from rosbot_msgs.msg import ImageCoord
+from rosbot_msgs.msg import ImageCoord, BlockDetection
 from cv_bridge import CvBridge
 from sensor_msgs.msg import Image, CameraInfo
 from message_filters import Subscriber, ApproximateTimeSynchronizer
@@ -46,12 +46,13 @@ class cv4cups(Node):
 		self.fy = None
 		self.cx = None
 		self.cy = None
-		self.tf = np.array([[-0.009,-0.097,0.995,0.256],[-1.0,0.002,-0.009,-0.015],[-0.001,-0.995,-0.097,0.142],[0.0,0.0,0.0,1.0]]) # from camera to base frame (echoed from ros w my scan pose)
+		self.tf = np.array([[0.142,-0.396,0.907,0.143],[-0.99,-0.054,0.131,0.004],[-0.003,-0.917,-0.399,0.424],[0.0,0.0,0.0,1.0]]) # from camera to base frame (echoed from ros w my scan pose)
 		self.depth_cutoff = 0 # initial depth cutoff in mm, adjusted dynamically per frame mm
 		self.color_sub = Subscriber(self, Image, '/depth_cam/color/image_raw', qos_profile=qos_profile_sensor_data)
 		self.depth_sub = Subscriber(self, Image, '/depth_cam/depth/image_raw', qos_profile=qos_profile_sensor_data)
 		self.camera_info_sub = self.create_subscription(CameraInfo, '/depth_cam/color/camera_info', self.camera_info_callback, qos_profile_sensor_data)
 		self.coord_pub = self.create_publisher(ImageCoord, '/imgCoord', 10)
+		self.cup_pub = self.create_publisher(BlockDetection, '/cv4cups/cup_detections', 10)
 		self.debug_pub = self.create_publisher(Image, '/cv4cups/debug_image', 10) # mask + center dot, view in rviz
 		self.sync = ApproximateTimeSynchronizer([self.color_sub, self.depth_sub], queue_size=10, slop=0.08)
 		self.sync.registerCallback(self.listener_callback)
@@ -92,42 +93,49 @@ class cv4cups(Node):
 		red_mask = cv2.bitwise_or(red, red2) # red and red, in COMBINATION
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_OPEN, kernel)
 		red_mask = cv2.morphologyEx(red_mask, cv2.MORPH_CLOSE, kernel)
-		self.depth_cutoff = 0
-		cups, single_cup = find_cups(red_mask, depthImg, self.depth_cutoff)
-		iters = 0
-		while len(cups) != 1 and iters < 100: # dynamic cutoff IS HERE!!!
-			if len(cups) > 1:
-				self.depth_cutoff -= 150 # too many cups, look closer
-			else:
-				self.depth_cutoff += 150 # no cups, look farther
-			cups, single_cup = find_cups(red_mask, depthImg, self.depth_cutoff)
-			iters += 1
-
-		if cups:
-			point, contour = min(cups, key=lambda c: c[0][0]) # the one cup, or the leftmost if depth adj couldn't get it down to one
-			debugImg = colorImg.copy()
+		# Detect each visible red cup independently. The previous dynamic depth
+		# cutoff selected one cup (or the leftmost), so the pyramid manager
+		# could not reliably identify cup 2 or cup 3 when several were visible.
+		cups = gaussianLaplacianEulerianPointRelocationProgramForAmerica(red_mask)
+		debugImg = colorImg.copy()
+		detections = []
+		for (pixel, contour) in cups:
+			if cv2.contourArea(contour) < 150:
+				continue
+			depth_point = self.get_median_depth_m(depthImg, contour)
+			if depth_point is None or not np.isfinite(depth_point):
+				continue
+			full_point = self.pixel_to_3d(pixel[0], pixel[1], depth_point)
+			if full_point is None:
+				continue
+			full_point = self.coord_adjust(full_point)
+			if not np.all(np.isfinite(full_point)):
+				continue
+			detections.append((depth_point, full_point))
 			cv2.drawContours(debugImg, [contour], -1, (0, 255, 0), 2)
-			debugImg = cv2.circle(debugImg, point, 5, (255, 0, 0), 3)
-		if not cups:
-			debugImg = colorImg.copy()
-			debug_msg = self.bridge.cv2_to_imgmsg(debugImg, encoding='bgr8')
-			self.debug_pub.publish(debug_msg)
-			return
+			cv2.circle(debugImg, pixel, 5, (255, 0, 0), 3)
+			detection = BlockDetection()
+			detection.header.stamp = color.header.stamp
+			# coord_adjust already converted the camera optical point using
+			# the measured camera->base_footprint calibration matrix.
+			detection.header.frame_id = 'base_footprint'
+			detection.color = 'red'
+			detection.position.x = float(full_point[0])
+			detection.position.y = float(full_point[1])
+			detection.position.z = float(full_point[2])
+			self.cup_pub.publish(detection)
 		debug_msg = self.bridge.cv2_to_imgmsg(debugImg, encoding='bgr8')
-		debug_msg.header = color.header # same timestamp and frame as the camera image it came from
-		self.debug_pub.publish(debug_msg) # published every frame, even with no cup, so you can see what the mask is doing
-		depth_point = self.get_median_depth_m(depthImg, contour)
-		if depth_point is None:
-			return
-		full_point = self.pixel_to_3d(point[0], point[1], depth_point) # full point in 3d camera optical frame
-		if full_point is None:
-			return
-		full_point = self.coord_adjust(full_point)
-		coord_msg = ImageCoord()
-		coord_msg.x = float(full_point[0])
-		coord_msg.y = float(full_point[1])
-		coord_msg.z = float(full_point[2])
-		self.coord_pub.publish(coord_msg) # legacy coordinate topic; keep existing consumers working
+		debug_msg.header = color.header
+		self.debug_pub.publish(debug_msg)
+		if detections:
+			# Keep the legacy one-point topic for existing clients. Use the
+			# nearest detected cup as before; the sequencer uses all detections.
+			_, nearest = min(detections, key=lambda d: d[0])
+			coord_msg = ImageCoord()
+			coord_msg.x = float(nearest[0])
+			coord_msg.y = float(nearest[1])
+			coord_msg.z = float(nearest[2])
+			self.coord_pub.publish(coord_msg)
 
 
 	def camera_info_callback(self, msg): # camera geom variables
