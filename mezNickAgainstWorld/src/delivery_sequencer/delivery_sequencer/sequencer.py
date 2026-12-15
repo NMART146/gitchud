@@ -74,7 +74,7 @@ class Sequencer(Node):
         # Minimum base_footprint-to-cup-center clearance; calibrate to chassis.
         self.declare_parameter('cup_min_center_clearance', 0.28)
         # Reject detections not near the requested cup (three red cups).
-        self.declare_parameter('cup_match_radius', 0.45)
+        self.declare_parameter('cup_match_radius', 0.15)
         self.declare_parameter('cup_detection_max_age', 1.5)
         self.declare_parameter('nav_stall_timeout', 18.0)
         self.declare_parameter('nav_min_progress', 0.05)
@@ -114,7 +114,7 @@ class Sequencer(Node):
         # cups can cause the robot to steer toward a different target.
         if self.estimated_cup_xy is not None and color == self.target_color:
             try:
-                stamp = Time.from_msg(msg.header.stamp)
+                stamp = Time.from_msg(msg.header.stamp, clock_type=self.get_clock().clock_type)
                 point = PointStamped()
                 point.header = msg.header
                 point.point = msg.position
@@ -411,7 +411,7 @@ class Sequencer(Node):
             detection = self.block_locations.get(color)
             if detection is None:
                 raise RuntimeError(f'No {color} block detection available')
-            image_time = Time.from_msg(detection.header.stamp)
+            image_time = Time.from_msg(detection.header.stamp, clock_type=self.get_clock().clock_type)
             age = (self.get_clock().now() - image_time).nanoseconds / 1e9
             if not 0.0 <= age <= float(self.get_parameter('cup_detection_max_age').value):
                 raise RuntimeError('Block detection is stale')
@@ -511,11 +511,6 @@ class Sequencer(Node):
                 self.get_logger().info('Approach goal reached; block passes arm reach checks')
             elif response.status == GoalStatus.STATUS_CANCELED and self.block_in_range:
                 self.get_logger().info('Approach canceled because block entered arm reach')
-            elif response.status == GoalStatus.STATUS_ABORTED:
-                self.get_logger().warn(
-                    'Nav2 aborted final approach, but block passes IK and reach '
-                    f'checks (x={target.x:.3f}, y={target.y:.3f}, '
-                    f'z={target.z:.3f}); attempting pickup')
             else:
                 raise RuntimeError(
                     f'Approach navigation ended with unexpected status {response.status}')
@@ -768,11 +763,11 @@ class Sequencer(Node):
             now = self.get_clock().now()
             fresh = (detection is not None and
                      detection.color.lower() == self.target_color and
-                     0.0 <= (now - Time.from_msg(detection.header.stamp)).nanoseconds / 1e9 <= float(self.get_parameter('cup_detection_max_age').value))
+                     0.0 <= (now - Time.from_msg(detection.header.stamp, clock_type=self.get_clock().clock_type)).nanoseconds / 1e9 <= float(self.get_parameter('cup_detection_max_age').value))
             if fresh:
                 point = PointStamped()
                 point.header, point.point = detection.header, detection.position
-                image_time = Time.from_msg(detection.header.stamp)
+                image_time = Time.from_msg(detection.header.stamp, clock_type=self.get_clock().clock_type)
                 if tracking:
                     # Save a stationary point; never reuse old camera-relative XYZ.
                     try:
@@ -795,7 +790,7 @@ class Sequencer(Node):
             # During pickup, account for movement since the camera observation.
             if tracking:
                 point = self.approach_block
-                age = (now - Time.from_msg(point.header.stamp)).nanoseconds / 1e9
+                age = (now - Time.from_msg(point.header.stamp, clock_type=self.get_clock().clock_type)).nanoseconds / 1e9
                 if not 0.0 <= age <= 5.0:
                     return None
                 image_time = Time()
@@ -862,7 +857,7 @@ class Sequencer(Node):
         if detection is None:
             return
         age = (self.get_clock().now() -
-               Time.from_msg(detection.header.stamp)).nanoseconds / 1e9
+               Time.from_msg(detection.header.stamp, clock_type=self.get_clock().clock_type)).nanoseconds / 1e9
         if not 0.0 <= age <= float(self.get_parameter('cup_detection_max_age').value):
             return
 

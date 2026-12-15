@@ -2,12 +2,26 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, GroupAction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from nav2_common.launch import RewrittenYaml
+
+
+def native_bringup(context):
+    if LaunchConfiguration('start_hardware').perform(context).lower() == 'true':
+        path = LaunchConfiguration('hardware_launch_file').perform(context)
+        if not path:
+            path = os.path.join(get_package_share_directory('controller'), 'launch', 'controller.launch.py')
+        return [IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
+            launch_arguments={'use_sim_time': 'false'}.items())]
+    if LaunchConfiguration('start_description').perform(context).lower() == 'true':
+        path = os.path.join(get_package_share_directory('jetrover_description'), 'launch', 'robot_description.launch.py')
+        return [IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
+            launch_arguments={'use_gui': 'false', 'use_rviz': 'false', 'use_sim_time': 'false'}.items())]
+    return []
 
 
 def generate_launch_description():
@@ -29,11 +43,11 @@ def generate_launch_description():
         description='RViz layout file (override for a custom saved view)'
     )
     start_camera_arg = DeclareLaunchArgument(
-        'start_camera', default_value='false')
+        'start_camera', default_value='true')
     sensors_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(rosbot_dir, 'launch', 'sensors_launch.py')),
-        launch_arguments={'launch_rviz': 'false'}.items())
+        launch_arguments={'launch_rviz': 'false', 'start_camera': LaunchConfiguration('start_camera'), 'align_mode': LaunchConfiguration('align_mode'), 'camera_publish_tf': LaunchConfiguration('camera_publish_tf')}.items())
     # Rewrite the BT path at launch time. Its absolute installed path changes
     # whenever the workspace moves or is renamed; never save it in the YAML.
     portable_nav_params = RewrittenYaml(
@@ -52,7 +66,7 @@ def generate_launch_description():
             'use_sim_time': 'false',
             # Run Nav2 as separate processes to make the velocity chain
             # unambiguous and lifecycle failures visible in launch logs.
-            'use_composition': 'false',
+            'use_composition': 'False',
             'log_level': 'info',
         }.items())
     arm_launch = IncludeLaunchDescription(
@@ -78,14 +92,25 @@ def generate_launch_description():
     rviz_node = Node(
         package='rviz2', executable='rviz2',
         name='rviz2', output='screen',
+        condition=IfCondition(LaunchConfiguration('launch_rviz')),
+        additional_env={'LIBGL_ALWAYS_SOFTWARE': LaunchConfiguration('rviz_software_rendering'),
+                        'QT_X11_NO_MITSHM': '1', 'QT_QPA_PLATFORM': 'xcb'},
         arguments=['-d', LaunchConfiguration('rviz_config')])
 
     return LaunchDescription([
         map_arg,
         params_arg,
         start_camera_arg,
+        DeclareLaunchArgument('align_mode', default_value='HW'),
+        DeclareLaunchArgument('camera_publish_tf', default_value='false'),
         rviz_config_arg,
-        sensors_launch,
+        DeclareLaunchArgument('launch_rviz', default_value='true'),
+        DeclareLaunchArgument('rviz_software_rendering', default_value='1'),
+        DeclareLaunchArgument('start_hardware', default_value='false'),
+        DeclareLaunchArgument('hardware_launch_file', default_value=''),
+        DeclareLaunchArgument('start_description', default_value='true'),
+        GroupAction(actions=[OpaqueFunction(function=native_bringup)], scoped=True),
+        GroupAction(actions=[sensors_launch], scoped=True),
         nav_launch,
         arm_launch,
         cv_node,

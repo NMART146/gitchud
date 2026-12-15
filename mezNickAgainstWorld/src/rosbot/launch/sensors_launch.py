@@ -1,26 +1,29 @@
 from ament_index_python.packages import get_package_share_directory, PackageNotFoundError
 import launch
 import launch_ros.actions
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration
 import os
+def launch_camera(context):
+    try:
+        path = get_package_share_directory('orbbec_camera')
+    except PackageNotFoundError:
+        raise RuntimeError('orbbec_camera unavailable; source its overlay or set start_camera:=false.')
+    camera_launch = os.path.join(path, 'launch', 'dabai_dcw.launch.py')
+    if not os.path.isfile(camera_launch):
+        raise RuntimeError(f'Camera launch file not found: {camera_launch}')
+    return [IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(camera_launch),
+        launch_arguments={'camera_name': 'depth_cam', 'publish_tf': LaunchConfiguration('camera_publish_tf'),
+                          'depth_registration': 'true', 'align_mode': LaunchConfiguration('align_mode')}.items())]
+
+
 def generate_launch_description():
     # Find the location of the package on your computer
     # The camera package lives in ~/third_party/orbbec_ws/src and is discovered
     # from ~/third_party/orbbec_ws/install after that overlay is sourced.
-    try:
-        camera_pkg_path = get_package_share_directory('orbbec_camera')
-    except PackageNotFoundError as exc:
-        raise RuntimeError(
-            'Cannot locate orbbec_camera. First source '
-            '~/third_party/orbbec_ws/install/local_setup.zsh (or .bash) '
-            'after sourcing ROS Humble.'
-        ) from exc
-    # ROS2 package discovery finds Orbbec in any sourced overlay.
-    # Keep the Orbbec source in ~/third_party/orbbec_ws/src and source its
-    # installed overlay before this workspace; do not pin an install prefix.
     rosbot_pkg_path = get_package_share_directory('rosbot')
     laser_filters_config = os.path.join(rosbot_pkg_path, 'config/lidar_filters_config_a1.yaml')
 
@@ -35,23 +38,17 @@ def generate_launch_description():
             "serial_baudrate": 115200,
             "frame_id": "lidar_frame",
             "angle_compensate": True,
+            "use_sim_time": False,
         }],
         remappings=[('scan', 'scan_raw')]
     )
 
 
-    camera_launch = IncludeLaunchDescription(
-        PythonLaunchDescriptionSource(
-            os.path.join(camera_pkg_path, 'launch/dabai_dcw.launch.py')),
-            launch_arguments = {"camera_name": "depth_cam", "publish_tf": "true",
-                                "depth_registration": "true", "align_mode": "HW"}.items()
-    )
-
     laser_filter = launch_ros.actions.Node(
             package='laser_filters',
             executable='scan_to_scan_filter_chain',
             output='screen',
-            parameters=[laser_filters_config],
+            parameters=[laser_filters_config, {'use_sim_time': False}],
             remappings=[('scan', 'scan_raw'),
                         ('scan_filtered', 'scan')]
         )
@@ -65,6 +62,8 @@ def generate_launch_description():
         condition=IfCondition(LaunchConfiguration('launch_rviz')),
         package='rviz2',
         executable='rviz2',
+        additional_env={'LIBGL_ALWAYS_SOFTWARE': LaunchConfiguration('rviz_software_rendering'),
+                        'QT_X11_NO_MITSHM': '1', 'QT_QPA_PLATFORM': 'xcb'},
         output='screen',
         arguments=[
             '-d', LaunchConfiguration('rviz_config')
@@ -72,11 +71,15 @@ def generate_launch_description():
     )
     return launch.LaunchDescription([
         DeclareLaunchArgument('launch_rviz', default_value='true'),
+        DeclareLaunchArgument('rviz_software_rendering', default_value='1'),
         DeclareLaunchArgument('rviz_config', default_value=os.path.join(
             get_package_share_directory('rosbot_nav'), 'rviz', 'nav2_default_view.rviz')), 
         lidar,
         laser_filter,
-        camera_launch,
+        DeclareLaunchArgument('start_camera', default_value='true'),
+        DeclareLaunchArgument('camera_publish_tf', default_value='true'),
+        DeclareLaunchArgument('align_mode', default_value='HW'),
+        OpaqueFunction(function=launch_camera, condition=IfCondition(LaunchConfiguration('start_camera'))),
         rviz,
     ])
 

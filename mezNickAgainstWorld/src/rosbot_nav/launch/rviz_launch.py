@@ -57,6 +57,8 @@ def generate_launch_description():
         condition=UnlessCondition(use_namespace),
         package='rviz2',
         executable='rviz2',
+        additional_env={'LIBGL_ALWAYS_SOFTWARE': LaunchConfiguration('rviz_software_rendering'),
+                        'QT_X11_NO_MITSHM': '1'},
         arguments=['-d', rviz_config_file],
         output='screen')
 
@@ -68,6 +70,8 @@ def generate_launch_description():
         condition=IfCondition(use_namespace),
         package='rviz2',
         executable='rviz2',
+        additional_env={'LIBGL_ALWAYS_SOFTWARE': LaunchConfiguration('rviz_software_rendering'),
+                        'QT_X11_NO_MITSHM': '1'},
         namespace=namespace,
         arguments=['-d', namespaced_rviz_config_file],
         output='screen',
@@ -94,6 +98,7 @@ def generate_launch_description():
     ld = LaunchDescription()
 
     # Declare the launch options
+    ld.add_action(DeclareLaunchArgument('rviz_software_rendering', default_value='1'))
     ld.add_action(declare_namespace_cmd)
     ld.add_action(declare_use_namespace_cmd)
     ld.add_action(declare_rviz_config_file_cmd)
@@ -103,7 +108,6 @@ def generate_launch_description():
     ld.add_action(start_namespaced_rviz_cmd)
 
     # Add other nodes and processes we need
-    ld.add_action(exit_event_handler)
-    ld.add_action(exit_event_handler_namespaced)
+
 
     return ld

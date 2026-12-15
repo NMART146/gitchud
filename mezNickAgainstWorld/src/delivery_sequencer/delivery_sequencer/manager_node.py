@@ -81,7 +81,7 @@ class PyramidManager(Node):
     async def set_place_parameters(self, nav, target):
         # Native ROS2 service API (does not require rclpy.parameter_client).
         if not self.param_client.service_is_ready():
-            ready = await asyncio.to_thread(self.param_client.wait_for_service,
+            ready = self.param_client.wait_for_service(
                                              timeout_sec=5.0)
             if not ready:
                 raise RuntimeError('/sequencer/set_parameters is unavailable')
@@ -102,7 +102,7 @@ class PyramidManager(Node):
         if outer.is_cancel_requested:
             raise asyncio.CancelledError()
         if not self.find_client.server_is_ready():
-            ready = await asyncio.to_thread(self.find_client.wait_for_server,
+            ready = self.find_client.wait_for_server(
                                              timeout_sec=10.0)
             if not ready:
                 raise RuntimeError('/find_and_pick action server unavailable')

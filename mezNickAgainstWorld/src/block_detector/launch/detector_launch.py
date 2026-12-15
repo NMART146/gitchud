@@ -16,7 +16,7 @@ def generate_launch_description():
             os.path.join(obcam_pkg_path, 'launch/dabai_dcw.launch.py')),
         launch_arguments={'camera_name': 'depth_cam',
                           'depth_registration': 'true',
-                          'align_mode':'HW'}.items()
+                          'align_mode':'SW'}.items()
     )
 
     block_node = Node(

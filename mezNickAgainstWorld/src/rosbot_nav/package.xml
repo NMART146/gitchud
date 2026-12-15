@@ -27,6 +27,10 @@
   <test_depend>launch</test_depend>
   <test_depend>launch_testing</test_depend>
 
+  <exec_depend>rviz2</exec_depend>
+  <exec_depend>nav2_rviz_plugins</exec_depend>
+  <exec_depend>ament_index_python</exec_depend>
+
   <export>
     <build_type>ament_cmake</build_type>
   </export>
