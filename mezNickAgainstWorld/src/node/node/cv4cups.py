@@ -8,7 +8,10 @@ from cv_bridge import CvBridge, CvBridgeError
 from sensor_msgs.msg import Image, CameraInfo
 from std_msgs.msg import Header
 from message_filters import Subscriber, ApproximateTimeSynchronizer
-from geometry_msgs.msg import Point
+from geometry_msgs.msg import Point, PointStamped
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformListener, TransformException
+from tf2_geometry_msgs import do_transform_point
 
 
 
@@ -45,7 +48,11 @@ class cv4cups(Node):
 		self.fy = None
 		self.cx = None
 		self.cy = None
-		self.tf = np.array([[-0.002,-0.626,0.78,0.099],[-1.0,-0.004,-0.006,-0.012],[0.007,-0.78,-0.626,0.354],[0.0,0.0,0.0,1.0]]) # from camera to base frame (echoed from ros w my scan pose)
+		self.tf_buffer = Buffer()
+		self.tf_listener = TransformListener(self.tf_buffer, self)
+		self.pending_points = []
+		self.info_frame = None
+		self.create_timer(0.1, self.publish_points)
 		self.info_size = None
 		self.depth_cutoff = 0 # initial depth cutoff in mm, adjusted dynamically per frame mm
 		self.color_sub = Subscriber(self, Image, '/depth_cam/color/image_raw', qos_profile=qos_profile_sensor_data)
@@ -63,7 +70,7 @@ class cv4cups(Node):
 		cv2.drawContours(mask, [contour], -1, 255, -1) # expects ONE contour
 		kernel = np.ones((5, 5), dtype=np.uint8)
 		mask = cv2.erode(mask, kernel, iterations=1)
-		valid_depths = depthImg[(mask > 0) & (depthImg > 0)]
+		valid_depths = depthImg[(mask > 0) & (depthImg > 50) & (depthImg < 3000)]
 		if len(valid_depths) == 0:
 			return None
 		return float(np.median(valid_depths))*0.001 # median depth in meters (for nav2 purposes)
@@ -75,14 +82,32 @@ class cv4cups(Node):
 		y = (v - self.cy) * z_m / self.fy
 		return x, y, z_m
 	
-	def coord_adjust(self, point):
-		xyz = np.array([point[0], point[1], point[2], 1.0])
-		xyz = self.tf @ xyz
-		cup_rad = 0.037 #radius in meters
-		angle = np.arctan2(xyz[1], xyz[0]) # angle from base to cup
-		xyz[0] += cup_rad * np.cos(angle) # adj x for cup rad
-		xyz[1] += cup_rad * np.sin(angle) # adj y for cup rad
-		return [xyz[0], xyz[1], xyz[2]]
+	def publish_points(self):
+		now = self.get_clock().now()
+		pending = []
+		for point in self.pending_points:
+			stamp = Time.from_msg(point.header.stamp, clock_type=now.clock_type)
+			if stamp.nanoseconds == 0 or (now - stamp).nanoseconds > 3000000000:
+				continue
+			try:
+				transform = self.tf_buffer.lookup_transform('base_footprint', point.header.frame_id, stamp)
+				xyz = do_transform_point(point, transform).point
+			except TransformException as error:
+				pending.append(point)
+				self.get_logger().warn(f'Camera TF unavailable: {error}', throttle_duration_sec=2.0)
+				continue
+			origin = transform.transform.translation
+			angle = np.arctan2(xyz.y - origin.y, xyz.x - origin.x)
+			xyz.x += float(0.037 * np.cos(angle))
+			xyz.y += float(0.037 * np.sin(angle))
+			if not np.all(np.isfinite([xyz.x, xyz.y, xyz.z])):
+				continue
+			msg = BlockDetection()
+			msg.position = xyz
+			msg.header = Header(stamp=point.header.stamp, frame_id='base_footprint')
+			msg.color = 'red'
+			self.coord_pub.publish(msg)
+		self.pending_points = pending[-200:]
 
 	def listener_callback(self, color, depth):
 		try:
@@ -121,16 +146,15 @@ class cv4cups(Node):
 		self.last_overlay_stamp = self.get_clock().now()
 		if self.info_size != (color.width, color.height):
 			return
+		if not self.info_frame or self.info_frame != color.header.frame_id or not self.info_frame.endswith('_optical_frame'):
+			self.get_logger().warn(f'Color image and CameraInfo optical frames invalid or inconsistent: {color.header.frame_id}, {self.info_frame}', throttle_duration_sec=5.0)
+			return
 		for depth_point, point, contour in candidates:
 			full_point = self.pixel_to_3d(point[0], point[1], depth_point)
 			if full_point is None:
 				continue
-			full_point = self.coord_adjust(full_point)
-			coord_msg = BlockDetection()
-			coord_msg.position = Point(x=float(full_point[0]), y=float(full_point[1]), z=float(full_point[2]))
-			coord_msg.header = Header(stamp=color.header.stamp, frame_id='base_link')
-			coord_msg.color = 'red'
-			self.coord_pub.publish(coord_msg)
+			self.pending_points.append(PointStamped(header=color.header, point=Point(x=float(full_point[0]), y=float(full_point[1]), z=float(full_point[2]))))
+		self.pending_points = self.pending_points[-200:]
 
 
 	def publish_debug(self, image, header):
@@ -150,6 +174,7 @@ class cv4cups(Node):
 			self.get_logger().warn(str(exc), throttle_duration_sec=5.0)
 
 	def camera_info_callback(self, msg): # camera geom variables
+		self.info_frame = msg.header.frame_id
 		self.info_size = (msg.width, msg.height)
 		self.fx = msg.k[0]
 		self.fy = msg.k[4]

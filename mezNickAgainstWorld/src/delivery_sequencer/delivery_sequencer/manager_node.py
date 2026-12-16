@@ -111,7 +111,10 @@ class PyramidManager(Node):
         goal.estimated_y = y
         goal.block_color = color
         goal.mode = mode
+        last_message = "No child feedback"
         def relay(message):
+            nonlocal last_message
+            last_message = message.feedback.status_msg
             self.feedback(outer, index, stage, message.feedback.status_msg)
         accepted = await self.find_client.send_goal_async(goal, feedback_callback=relay)
         if not accepted.accepted:
@@ -126,7 +129,7 @@ class PyramidManager(Node):
                 raise asyncio.CancelledError()
             if (result.status != GoalStatus.STATUS_SUCCEEDED or
                     not result.result.succeeded or result.result.error_occured):
-                raise RuntimeError(f'{stage} failed: action status {result.status}')
+                raise RuntimeError(f'{stage} failed: action status {result.status}; last feedback: {last_message}')
         finally:
             self.active_child = None
 

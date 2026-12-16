@@ -5,7 +5,8 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction, GroupAction
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, Command, FindExecutable
+from launch_ros.parameter_descriptions import ParameterValue
 from launch_ros.actions import Node
 from nav2_common.launch import RewrittenYaml
 
@@ -16,11 +17,13 @@ def native_bringup(context):
         if not path:
             path = os.path.join(get_package_share_directory('controller'), 'launch', 'controller.launch.py')
         return [IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
-            launch_arguments={'use_sim_time': 'false'}.items())]
+            launch_arguments={'use_sim_time': 'false', 'use_gui': 'false', 'use_rviz': 'false'}.items())]
     if LaunchConfiguration('start_description').perform(context).lower() == 'true':
-        path = os.path.join(get_package_share_directory('jetrover_description'), 'launch', 'robot_description.launch.py')
-        return [IncludeLaunchDescription(PythonLaunchDescriptionSource(path),
-            launch_arguments={'use_gui': 'false', 'use_rviz': 'false', 'use_sim_time': 'false'}.items())]
+        path = os.path.join(get_package_share_directory('jetrover_description'), 'urdf', 'jetrover.xacro')
+        return [Node(package='robot_state_publisher', executable='robot_state_publisher',
+            name='robot_state_publisher', output='screen', parameters=[{
+                'robot_description': ParameterValue(Command([FindExecutable(name='xacro'), ' ', path]), value_type=str),
+                'use_sim_time': False}])]
     return []
 
 
@@ -102,7 +105,7 @@ def generate_launch_description():
         params_arg,
         start_camera_arg,
         DeclareLaunchArgument('align_mode', default_value='HW'),
-        DeclareLaunchArgument('camera_publish_tf', default_value='false'),
+        DeclareLaunchArgument('camera_publish_tf', default_value='true'),
         rviz_config_arg,
         DeclareLaunchArgument('launch_rviz', default_value='true'),
         DeclareLaunchArgument('rviz_software_rendering', default_value='1'),

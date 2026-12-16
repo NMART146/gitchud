@@ -6,8 +6,9 @@ import time
 import rclpy
 from action_msgs.msg import GoalStatus
 from ament_index_python.packages import get_package_share_directory
-from geometry_msgs.msg import PointStamped
-from nav2_msgs.action import NavigateToPose
+from geometry_msgs.msg import Point, PointStamped
+from statistics import median
+from nav2_msgs.action import ComputePathToPose, NavigateToPose
 from rclpy.action import ActionClient, ActionServer, GoalResponse, CancelResponse
 from rclpy.node import Node
 from rclpy.parameter import Parameter
@@ -66,7 +67,7 @@ class Sequencer(Node):
         # Height correction relative to the detected block center in base_footprint.
         # Negative lowers the gripper. Lowered another 0.0508 m (2 inches)
         # from the previous -0.035 m calibration; tune with care near the floor.
-        self.declare_parameter('pick_vertical_offset', -0.0858)
+        self.declare_parameter('pick_vertical_offset', -0.1)
         # Distance to the estimated cup center when planning the final approach.
         self.declare_parameter('cup_approach_standoff', 0.31)
         # Staging waypoint is outside the cup; NEVER navigate to cup center.
@@ -76,14 +77,27 @@ class Sequencer(Node):
         # Reject detections not near the requested cup (three red cups).
         self.declare_parameter('cup_match_radius', 0.25)
         self.declare_parameter('cup_detection_max_age', 3.0)
+        self.declare_parameter('scan_pitch', -30.0)
+        self.declare_parameter('close_scan_pitch', -50.0)
+        self._tracking_lost = False
+        self._scan_pitch = None
+        self.declare_parameter('cup_replan_shift', 0.06)
+        self._approach_waypoint = None
+        self._approach_replan = False
+        self._approach_started = 0.0
         self.declare_parameter('nav_stall_timeout', 18.0)
         self.declare_parameter('nav_min_progress', 0.05)
 
         self.navigation_client = ActionClient(
             self, NavigateToPose, '/navigate')
 
+        self.path_client = ActionClient(self, ComputePathToPose, '/compute_path_to_pose')
+
         self.pick_client = ActionClient(
             self, Move, '/pick')
+
+        self.stow_client = ActionClient(self, Move, '/stow')
+        self.scan_client = ActionClient(self, Move, '/scan_pose')
 
         self.place_client = ActionClient(
             self, Move, '/place')
@@ -102,6 +116,10 @@ class Sequencer(Node):
             BlockDetection, '/cv4cups/cup_detections',
             self.block_callback, 10)
         self.pending_detections = []
+        self.local_samples = []
+        self.local_sample_start = None
+        self.local_reference = None
+        self.scan_ready_stamp = None
         self.create_timer(0.1, self.process_detections)
         self.block_locations = {
             'red': None,
@@ -109,10 +127,30 @@ class Sequencer(Node):
             'blue': None,
         }
     def block_callback(self, msg):
+        if self.scan_ready_stamp is None or Time.from_msg(msg.header.stamp, clock_type=self.get_clock().clock_type) < self.scan_ready_stamp:
+            return
         if msg.color.lower() != self.target_color:
             return
         if not msg.header.frame_id or not all(math.isfinite(v) for v in (
                 msg.position.x, msg.position.y, msg.position.z)):
+            return
+        if self.local_sample_start is not None:
+            stamp = Time.from_msg(msg.header.stamp, clock_type=self.get_clock().clock_type)
+            age = (self.get_clock().now() - stamp).nanoseconds / 1e9
+            if stamp >= self.local_sample_start and 0.0 <= age <= float(self.get_parameter('cup_detection_max_age').value):
+                try:
+                    point = PointStamped(header=msg.header, point=msg.position)
+                    if msg.header.frame_id != 'base_footprint':
+                        point = do_transform_point(point, self.tf_buffer.lookup_transform(
+                            'base_footprint', msg.header.frame_id, stamp))
+                    q = point.point
+                    ref = self.local_reference
+                    distance = math.hypot(q.x - ref.x, q.y - ref.y)
+                    if all(math.isfinite(v) for v in (q.x, q.y, q.z)) and distance <= 0.20:
+                        self.local_samples.append((stamp.nanoseconds, distance, q))
+                        self.local_samples = self.local_samples[-200:]
+                except TransformException as error:
+                    self.get_logger().warn(f'Local cup TF unavailable: {error}', throttle_duration_sec=2.0)
             return
         self.pending_detections.append(msg)
         self.pending_detections = self.pending_detections[-100:]
@@ -156,13 +194,13 @@ class Sequencer(Node):
             matches.append((score, -stamp.nanoseconds, msg, odom_point))
         self.pending_detections = pending[-100:]
         if matches:
-            score, _, msg, odom_point = min(matches, key=lambda item: (item[0], item[1]))
+            score, _, msg, odom_point = min(matches, key=lambda item: (item[1], item[0]))
             old = self.block_locations.get(self.target_color)
             if old is None or Time.from_msg(msg.header.stamp).nanoseconds >= Time.from_msg(old.header.stamp).nanoseconds:
                 self.block_locations[self.target_color] = msg
                 if self.state == SequencerState.MOVING_TO_BLOCK_IN_SIGHT:
                     self.approach_block = odom_point
-                self.get_logger().info(f'Accepted cup, map estimate error {score:.2f} m', throttle_duration_sec=1.0)
+                self.get_logger().info(f'Accepted cup: local=({msg.position.x:.3f}, {msg.position.y:.3f}, {msg.position.z:.3f}), age={(now - Time.from_msg(msg.header.stamp, clock_type=now.clock_type)).nanoseconds / 1e9:.2f}s, map error={score:.2f}m', throttle_duration_sec=1.0)
         self.navigation_feedback_callback(None)
 
     def goal_callback(self, request):
@@ -184,6 +222,7 @@ class Sequencer(Node):
                 return GoalResponse.REJECT
 
         self.pending_detections.clear()
+        self.scan_ready_stamp = None
         self.target_color = color if mode != 'place' else None
         self.block_locations = {color: None for color in self.block_locations}
         self.block_found = False
@@ -230,7 +269,15 @@ class Sequencer(Node):
 
             success = True
             if mode in ('pick', 'both'):
-                success = await self.move_to_block_estimate(goal_handle)
+                success = await self.stow_arm(goal_handle)
+                if success and not goal_handle.is_cancel_requested:
+                    if await self.scan_for_cup(goal_handle, close_first=False):
+                        success = True
+                    elif not goal_handle.is_cancel_requested:
+                        await self.set_scan_pose(goal_handle, float(self.get_parameter('scan_pitch').value))
+                        success = await self.move_to_block_estimate(goal_handle)
+                    else:
+                        success = False
                 if success and not goal_handle.is_cancel_requested:
                     success = await self.move_to_block_in_sight(goal_handle)
                 if success and not goal_handle.is_cancel_requested:
@@ -268,13 +315,87 @@ class Sequencer(Node):
             self.estimated_cup_xy = None
         return result
 
+    async def stow_arm(self, goal_handle):
+        if not self.stow_client.server_is_ready():
+            raise RuntimeError('Arm stow server is not ready')
+        self.publish_feedback(goal_handle, 'Returning arm to default position')
+        handle = await self.stow_client.send_goal_async(Move.Goal())
+        if not handle.accepted:
+            raise RuntimeError('Arm stow goal rejected')
+        self.arm_goal = handle
+        try:
+            if goal_handle.is_cancel_requested:
+                handle.cancel_goal_async()
+            response = await handle.get_result_async()
+            if goal_handle.is_cancel_requested:
+                return False
+            if response.status != GoalStatus.STATUS_SUCCEEDED or not response.result.succeeded or response.result.error_occured:
+                raise RuntimeError(f'Arm stow failed: status {response.status}')
+            self.pending_detections.clear()
+            self.block_locations = {color: None for color in self.block_locations}
+            self.approach_block = None
+            self.scan_ready_stamp = self.get_clock().now()
+            self.state = SequencerState.MOVING_TO_BLOCK_ESTIMATE
+            self.publish_feedback(goal_handle, 'Arm stowed; starting navigation')
+            return True
+        finally:
+            self.arm_goal = None
+
+    async def set_scan_pose(self, goal_handle, pitch):
+        if self.navigation_goal is not None:
+            raise RuntimeError('Cannot scan while navigation is active')
+        if goal_handle.is_cancel_requested:
+            return False
+        self.scan_ready_stamp = None
+        self.pending_detections.clear()
+        self.block_locations[self.target_color] = None
+        self.approach_block = None
+        self.local_samples.clear()
+        if not self.scan_client.server_is_ready():
+            raise RuntimeError('Scan pose action server is not ready')
+        target = Move.Goal(x=0.18, y=0.02, z=0.32, roll=0.0, pitch=pitch)
+        inverse_kinematics(target)
+        self.publish_feedback(goal_handle, f'Moving arm to scan pitch {pitch:.1f} deg')
+        handle = await self.scan_client.send_goal_async(target)
+        if not handle.accepted:
+            raise RuntimeError('Scan pose rejected')
+        self.arm_goal = handle
+        try:
+            if goal_handle.is_cancel_requested:
+                handle.cancel_goal_async()
+            response = await handle.get_result_async()
+            if goal_handle.is_cancel_requested:
+                return False
+            if response.status != GoalStatus.STATUS_SUCCEEDED or not response.result.succeeded or response.result.error_occured:
+                raise RuntimeError(f'Scan pose failed: status {response.status}')
+            self._scan_pitch = pitch
+            self.scan_ready_stamp = self.get_clock().now()
+            return True
+        finally:
+            self.arm_goal = None
+
+    async def scan_for_cup(self, goal_handle, close_first=True):
+        pitches = [float(self.get_parameter('close_scan_pitch').value),
+                   float(self.get_parameter('scan_pitch').value)]
+        if not close_first:
+            pitches.reverse()
+        self.state = SequencerState.MOVING_TO_BLOCK_ESTIMATE
+        for pitch in pitches:
+            if not await self.set_scan_pose(goal_handle, pitch):
+                return False
+            self.publish_feedback(goal_handle, f'Scanning for cup at pitch {pitch:.1f} deg')
+            if await self._wait_for_cup_detection(goal_handle, 5.0):
+                self.publish_feedback(goal_handle, f'Fresh cup found at scan pitch {pitch:.1f} deg')
+                return True
+        return False
+
     def _start_navigation_progress(self):
         self._nav_progress_best = float('inf')
         self._nav_progress_time = time.monotonic()
         self._nav_stall_reason = None
 
     def _observe_navigation_progress(self, distance):
-        if not math.isfinite(distance):
+        if not math.isfinite(distance) or distance <= 0.0:
             return
         delta = float(self.get_parameter('nav_min_progress').value)
         if distance < self._nav_progress_best - delta:
@@ -367,55 +488,93 @@ class Sequencer(Node):
                     self.state = SequencerState.MOVING_TO_BLOCK_IN_SIGHT
                     return True
                 raise RuntimeError('Near cup estimate but no matching recent cup detection; refusing blind approach')
-            yaw = math.atan2(estimated_y - ry, estimated_x - rx)
-            nav_goal = NavigateToPose.Goal()
-            nav_goal.pose.header.frame_id = 'map'
-            nav_goal.pose.header.stamp = self.get_clock().now().to_msg()
-            nav_goal.pose.pose.position.x = estimated_x - stage_distance * math.cos(yaw)
-            nav_goal.pose.pose.position.y = estimated_y - stage_distance * math.sin(yaw)
-            nav_goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
-            nav_goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
-            self.get_logger().info(
-                f'Cup staging: robot=({rx:.2f},{ry:.2f}), '
-                f'cup estimate=({estimated_x:.2f},{estimated_y:.2f}), '
-                f'distance={distance:.2f} m, waypoint='
-                f'({nav_goal.pose.pose.position.x:.2f},'
-                f'{nav_goal.pose.pose.position.y:.2f}), '
-                f'stand-off={stage_distance:.2f} m')
-            self._start_navigation_progress()
-            nav_handler = await self.navigation_client.send_goal_async(
-                nav_goal,
-                feedback_callback=self.navigation_feedback_callback,
-            )
-
-            if not nav_handler.accepted:
-                raise RuntimeError("Navigation goal was rejected")
-
-            self.navigation_goal = nav_handler
-            if goal_handle.is_cancel_requested:
-                nav_handler.cancel_goal_async()
-            # A detection may have arrived before the goal was accepted.
-            self.navigation_feedback_callback(None)
-            nav_response = await nav_handler.get_result_async()
-            if goal_handle.is_cancel_requested:
-                return False
-            if self._nav_stall_reason:
-                raise RuntimeError(self._nav_stall_reason)
-            if self.block_found and nav_response.status in (
-                    GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_SUCCEEDED):
-                # Wait for navigation to finish stopping before advancing.
-                self.state = SequencerState.MOVING_TO_BLOCK_IN_SIGHT
-                self.publish_feedback(goal_handle, 'Block located; estimate navigation stopped')
-                self.get_logger().info('Block located; estimate navigation stopped')
-                return True
-            if nav_response.status != GoalStatus.STATUS_SUCCEEDED:
-                raise RuntimeError(f'Navigation to cup staging waypoint failed (Nav2 status {nav_response.status})')
-            self.publish_feedback(goal_handle, 'At safe staging waypoint; waiting briefly for cup detection')
-            if await self._wait_for_cup_detection(goal_handle):
+            if await self._wait_for_cup_detection(goal_handle, 2.0):
                 self.block_found = True
                 self.state = SequencerState.MOVING_TO_BLOCK_IN_SIGHT
                 return True
-            raise RuntimeError('At safe staging waypoint but cup not detected; refusing blind approach')
+            if not self.path_client.server_is_ready():
+                raise RuntimeError('Nav2 path planner is not ready')
+            for extra, angle in ((0.0, 0.0), (0.0, 25.0), (0.0, -25.0),
+                                 (0.10, 0.0), (0.10, 35.0), (0.10, -35.0)):
+                if goal_handle.is_cancel_requested:
+                    return False
+                if self.get_block_position('map') is not None:
+                    self.block_found = True
+                    self.state = SequencerState.MOVING_TO_BLOCK_IN_SIGHT
+                    return True
+                robot_tf = self.tf_buffer.lookup_transform('map', 'base_footprint', Time())
+                rx = robot_tf.transform.translation.x
+                ry = robot_tf.transform.translation.y
+                yaw = math.atan2(estimated_y - ry, estimated_x - rx) + math.radians(angle)
+                radius = stage_distance + extra
+                nav_goal = NavigateToPose.Goal()
+                nav_goal.pose.header.frame_id = 'map'
+                nav_goal.pose.header.stamp = self.get_clock().now().to_msg()
+                nav_goal.pose.pose.position.x = estimated_x - radius * math.cos(yaw)
+                nav_goal.pose.pose.position.y = estimated_y - radius * math.sin(yaw)
+                nav_goal.pose.pose.orientation.z = math.sin(yaw / 2.0)
+                nav_goal.pose.pose.orientation.w = math.cos(yaw / 2.0)
+                self.get_logger().info(
+                    f'Cup staging candidate: ({nav_goal.pose.pose.position.x:.2f}, '
+                    f'{nav_goal.pose.pose.position.y:.2f}), stand-off={radius:.2f} m')
+                plan = ComputePathToPose.Goal()
+                plan.goal = nav_goal.pose
+                plan.use_start = False
+                plan.planner_id = 'GridBased'
+                planner = await self.path_client.send_goal_async(plan)
+                if not planner.accepted:
+                    self.get_logger().warn('Staging path request rejected')
+                    continue
+                if goal_handle.is_cancel_requested:
+                    await planner.cancel_goal_async()
+                    return False
+                planned = await planner.get_result_async()
+                if goal_handle.is_cancel_requested:
+                    return False
+                poses = planned.result.path.poses
+                if planned.status != GoalStatus.STATUS_SUCCEEDED or not poses:
+                    self.get_logger().warn(f'Staging path unavailable: status {planned.status}')
+                    continue
+                if any(math.hypot(p.pose.position.x - estimated_x,
+                                  p.pose.position.y - estimated_y) < clearance for p in poses):
+                    self.get_logger().warn('Staging path violates estimated cup clearance')
+                    continue
+                if self.get_block_position('map') is not None:
+                    self.block_found = True
+                    self.state = SequencerState.MOVING_TO_BLOCK_IN_SIGHT
+                    return True
+                nav_goal.pose.header.stamp = self.get_clock().now().to_msg()
+                self._start_navigation_progress()
+                nav_handler = await self.navigation_client.send_goal_async(
+                    nav_goal, feedback_callback=self.navigation_feedback_callback)
+                if not nav_handler.accepted:
+                    self.get_logger().warn('Staging navigation goal rejected')
+                    continue
+                self.navigation_goal = nav_handler
+                if goal_handle.is_cancel_requested:
+                    nav_handler.cancel_goal_async()
+                self.navigation_feedback_callback(None)
+                nav_response = await nav_handler.get_result_async()
+                self.navigation_goal = None
+                if goal_handle.is_cancel_requested:
+                    return False
+                if self._nav_stall_reason:
+                    raise RuntimeError(self._nav_stall_reason)
+                if self.get_block_position('map') is not None:
+                    self.block_found = True
+                    self.state = SequencerState.MOVING_TO_BLOCK_IN_SIGHT
+                    return True
+                self.block_found = False
+                if nav_response.status not in (GoalStatus.STATUS_SUCCEEDED, GoalStatus.STATUS_ABORTED, GoalStatus.STATUS_CANCELED):
+                    raise RuntimeError(f'Unexpected staging navigation status {nav_response.status}')
+                self.get_logger().info(f'Staging navigation ended with status {nav_response.status}; checking for cup')
+                if await self._wait_for_cup_detection(goal_handle, 3.0):
+                    self.block_found = True
+                    self.state = SequencerState.MOVING_TO_BLOCK_IN_SIGHT
+                    return True
+                if nav_response.status == GoalStatus.STATUS_CANCELED:
+                    raise RuntimeError('Staging navigation canceled without a fresh cup detection')
+            raise RuntimeError('No usable staging waypoint with a fresh cup detection')
         except Exception as e:
             self.get_logger().error(str(e))
             self.state = SequencerState.FAILED
@@ -425,6 +584,24 @@ class Sequencer(Node):
             self.navigation_goal = None
 
     async def move_to_block_in_sight(self, goal_handle):
+        for attempt in range(5):
+            self._approach_replan = False
+            self._tracking_lost = False
+            self._approach_waypoint = None
+            self._stop_due_to_clearance = False
+            if not await self.scan_for_cup(goal_handle, close_first=True):
+                self.publish_feedback(goal_handle, 'Cup not visible in either stationary scan pose')
+                return False
+            success = await self._approach_once(goal_handle)
+            if not success:
+                return False
+            if not self._approach_replan and not self._tracking_lost:
+                return True
+            self.publish_feedback(goal_handle, f'Approach stopped; rescanning ({attempt + 1}/5)')
+        self.publish_feedback(goal_handle, 'Approach recovery limit reached; stopping')
+        return False
+
+    async def _approach_once(self, goal_handle):
         self.delivery_goal = goal_handle
         self.state = SequencerState.MOVING_TO_BLOCK_IN_SIGHT
         self.target_color = goal_handle.request.block_color.lower()
@@ -440,7 +617,8 @@ class Sequencer(Node):
                 raise RuntimeError('Navigation server is not ready')
 
             if not await self._wait_for_cup_detection(goal_handle):
-                raise RuntimeError("No fresh matching cup after staging")
+                self._tracking_lost = True
+                return True
             color = goal_handle.request.block_color.lower()
             detection = self.block_locations.get(color)
             if detection is None:
@@ -482,7 +660,6 @@ class Sequencer(Node):
             except ValueError:
                 pass
             else:
-                self._lock_pick_target(immediate_target)
                 self.block_in_range = True
                 self.publish_feedback(goal_handle,
                                       'Already within pickup reach; skipping approach navigation')
@@ -509,6 +686,8 @@ class Sequencer(Node):
                 f'{nav_goal.pose.pose.position.y:.2f}), '
                 f'cup stand-off={stand_off:.2f} m')
             # Plan once: replanning this short approach can create a large loop.
+            self._approach_waypoint = (block.x, block.y)
+            self._approach_started = time.monotonic()
             nav_goal.behavior_tree = os.path.join(
                 get_package_share_directory('delivery_sequencer'),
                 'behavior_trees', 'approach_block.xml')
@@ -533,23 +712,18 @@ class Sequencer(Node):
             if self._nav_stall_reason:
                 raise RuntimeError(self._nav_stall_reason)
             if self.state == SequencerState.FAILED:
-                raise RuntimeError('Approach stopped due to lost cup tracking or safety clearance')
-            try:
-                target = self.get_pick_target()
-            except ValueError as error:
-                raise RuntimeError(
-                    f'Approach navigation ended with status {response.status}; '
-                    f'block is not safely reachable: {error}') from error
+                raise RuntimeError('Approach stopped: minimum cup safety clearance violated')
 
+            if (self._approach_replan or self._tracking_lost) and response.status in (GoalStatus.STATUS_CANCELED, GoalStatus.STATUS_SUCCEEDED):
+                return True
             if response.status == GoalStatus.STATUS_SUCCEEDED:
-                self.get_logger().info('Approach goal reached; block passes arm reach checks')
+                self.get_logger().info('Approach goal reached; acquiring fresh local grasp')
             elif response.status == GoalStatus.STATUS_CANCELED and self.block_in_range:
                 self.get_logger().info('Approach canceled because block entered arm reach')
             else:
                 raise RuntimeError(
                     f'Approach navigation ended with unexpected status {response.status}')
 
-            self._lock_pick_target(target)
             self.state = SequencerState.PICKING_BLOCK
             return True
         except Exception as error:
@@ -569,15 +743,19 @@ class Sequencer(Node):
                 return False
             if not self.pick_client.server_is_ready():
                 raise RuntimeError('Pick server is not ready')
-            target = self.locked_pick_target
-            if target is None or self.locked_pick_robot_xy is None:
-                raise RuntimeError('No validated pickup target was locked after navigation')
-            current = self.tf_buffer.lookup_transform('map', 'base_footprint', Time())
-            motion = math.hypot(current.transform.translation.x - self.locked_pick_robot_xy[0],
-                                current.transform.translation.y - self.locked_pick_robot_xy[1])
-            if motion > 0.04:
-                raise RuntimeError(
-                    f'Robot moved {motion:.2f} m after grasp target was frozen; refusing stale arm move')
+            try:
+                target = await self._fresh_local_pick_target(goal_handle)
+            except RuntimeError:
+                if goal_handle.is_cancel_requested:
+                    return False
+                if not await self.scan_for_cup(goal_handle, close_first=True):
+                    raise RuntimeError('Cup not visible in either pickup scan pose')
+                self.state = SequencerState.PICKING_BLOCK
+                if self.get_block_position('odom') is None:
+                    raise RuntimeError('Cannot associate rescanned cup in odom')
+                target = await self._fresh_local_pick_target(goal_handle)
+            if goal_handle.is_cancel_requested:
+                return False
             self.get_logger().info(
                 f'Pickup arm target (base_footprint): '
                 f'x={target.x:.3f} m, y={target.y:.3f} m, z={target.z:.3f} m; '
@@ -596,7 +774,7 @@ class Sequencer(Node):
                 return False
             if (response.status != GoalStatus.STATUS_SUCCEEDED or
                     not response.result.succeeded or response.result.error_occured):
-                raise RuntimeError('Pick failed')
+                raise RuntimeError(f'Pick failed: status={response.status}, succeeded={response.result.succeeded}, error={response.result.error_occured}; target=({target.x:.3f}, {target.y:.3f}, {target.z:.3f}), pitch={target.pitch:.1f}')
 
             self.state = SequencerState.MOVING_TO_PLACE_POSITION
             self.publish_feedback(goal_handle, 'Cup pickup action succeeded; arm stowed; ready for pyramid navigation')
@@ -732,7 +910,7 @@ class Sequencer(Node):
                 return False
             if (response.status != GoalStatus.STATUS_SUCCEEDED or
                     not response.result.succeeded or response.result.error_occured):
-                raise RuntimeError('Place failed')
+                raise RuntimeError(f'Place failed: status={response.status}, succeeded={response.result.succeeded}, error={response.result.error_occured}; target=({x:.3f}, {y:.3f}, {z:.3f}), pitch={pitch:.1f}')
 
             self.state = SequencerState.DONE
             self.publish_feedback(goal_handle, 'Block placed; arm stowed')
@@ -745,8 +923,9 @@ class Sequencer(Node):
         finally:
             self.arm_goal = None
 
-    def get_pick_target(self):
-        block = self.get_block_position('base_footprint')
+    def get_pick_target(self, block=None):
+        if block is None:
+            block = self.get_block_position('base_footprint')
         if block is None:
             raise ValueError('No recent block position available for picking')
         # Do not reach into a cup that's already inside the chassis clearance.
@@ -768,7 +947,7 @@ class Sequencer(Node):
             inverse_kinematics(target)
         except ValueError as error:
             raise ValueError(
-                f'{error} Block target in base_footprint: '
+                f'{error} IK target in base_footprint (cup={block.point.x:.3f}, {block.point.y:.3f}, {block.point.z:.3f}): '
                 f'x={target.x:.3f}, y={target.y:.3f}, z={target.z:.3f}, '
                 f'pitch={target.pitch:.1f}') from error
         # Check the spare reach, then send the arm the measured block position.
@@ -780,14 +959,75 @@ class Sequencer(Node):
             raise ValueError('Too far from block for a reliable grip') from error
         return target
 
-    def _lock_pick_target(self, target):
-        # Capture one validated arm target after stopping navigation. Camera
-        # observations can expire while Nav2 finishes canceling, so do not
-        # recompute a potentially different target in the arm handoff.
-        pose = self.tf_buffer.lookup_transform('map', 'base_footprint', Time())
-        self.locked_pick_robot_xy = (
-            pose.transform.translation.x, pose.transform.translation.y)
-        self.locked_pick_target = target
+    async def _fresh_local_pick_target(self, goal_handle):
+        if self.approach_block is None:
+            raise RuntimeError('No tracked cup available for local association')
+        reference = do_transform_point(self.approach_block, self.tf_buffer.lookup_transform(
+            'base_footprint', 'odom', Time())).point
+        self.local_reference = reference
+        self.local_samples = []
+        self.local_sample_start = None
+        done = Future(executor=self.executor)
+        start = time.monotonic()
+        initial_pose = None
+
+        def poll():
+            nonlocal initial_pose
+            if done.done():
+                return
+            if goal_handle.is_cancel_requested:
+                done.set_result(None)
+                return
+            if time.monotonic() - start > 8.0:
+                done.set_result(None)
+                return
+            if time.monotonic() - start < 0.5:
+                return
+            try:
+                pose = self.tf_buffer.lookup_transform('odom', 'base_footprint', Time()).transform
+                if initial_pose is None:
+                    initial_pose = pose
+                    self.local_reference = do_transform_point(self.approach_block, self.tf_buffer.lookup_transform(
+                        'base_footprint', 'odom', Time())).point
+                    self.local_sample_start = self.get_clock().now()
+                    return
+                a, b = initial_pose.translation, pose.translation
+                qa, qb = initial_pose.rotation, pose.rotation
+                dot = abs(qa.x*qb.x + qa.y*qb.y + qa.z*qb.z + qa.w*qb.w)
+                if math.hypot(a.x-b.x, a.y-b.y) > 0.01 or 2*math.acos(min(1.0, dot)) > 0.03:
+                    initial_pose = None
+                    self.local_sample_start = None
+                    self.local_samples.clear()
+                    return
+            except TransformException:
+                initial_pose = None
+                self.local_sample_start = None
+                self.local_samples.clear()
+                return
+            now = self.get_clock().now().nanoseconds
+            frames = {}
+            for stamp, distance, point in self.local_samples:
+                if not 0 <= now - stamp <= int(float(self.get_parameter('cup_detection_max_age').value) * 1e9):
+                    continue
+                if stamp not in frames or distance < frames[stamp][0]:
+                    frames[stamp] = (distance, point)
+            if len(frames) >= 5:
+                points = [frames[k][1] for k in sorted(frames)[-5:]]
+                center = Point(x=median([p.x for p in points]), y=median([p.y for p in points]), z=median([p.z for p in points]))
+                if max(math.dist((p.x,p.y,p.z), (center.x,center.y,center.z)) for p in points) <= 0.04:
+                    done.set_result(center)
+
+        timer = self.create_timer(0.1, poll)
+        try:
+            point = await done
+        finally:
+            self.destroy_timer(timer)
+            self.local_sample_start = None
+            self.local_samples.clear()
+        if point is None:
+            raise RuntimeError('No stable fresh local CV cup position after approach')
+        self.get_logger().info(f'Local CV median: x={point.x:.3f}, y={point.y:.3f}, z={point.z:.3f}')
+        return self.get_pick_target(PointStamped(point=point))
 
     def get_block_position(self, target_frame):
         detection = self.block_locations.get(self.target_color)
@@ -825,9 +1065,11 @@ class Sequencer(Node):
             if tracking:
                 point = self.approach_block
                 age = (now - Time.from_msg(point.header.stamp, clock_type=self.get_clock().clock_type)).nanoseconds / 1e9
-                if not 0.0 <= age <= 5.0:
+                if not 0.0 <= age <= float(self.get_parameter('cup_detection_max_age').value):
                     return None
                 image_time = Time()
+            if target_frame == point.header.frame_id:
+                return point
             transform = self.tf_buffer.lookup_transform(
                 target_frame, point.header.frame_id, image_time)
             transformed = do_transform_point(point, transform)
@@ -844,7 +1086,8 @@ class Sequencer(Node):
         if feedback_msg is not None:
             if self.state in (SequencerState.MOVING_TO_BLOCK_ESTIMATE,
                               SequencerState.MOVING_TO_BLOCK_IN_SIGHT):
-                self._observe_navigation_progress(feedback_msg.feedback.distance_remaining)
+                if self.navigation_goal is not None:
+                    self._observe_navigation_progress(feedback_msg.feedback.distance_remaining)
             status_msg = f'Distance remaining: {feedback_msg.feedback.distance_remaining:.2f} m'
             self.get_logger().info(
                 status_msg, throttle_duration_sec=1.0)
@@ -854,7 +1097,7 @@ class Sequencer(Node):
             return
 
         if self.state == SequencerState.MOVING_TO_BLOCK_IN_SIGHT:
-            if self.block_in_range or self._stop_due_to_clearance:
+            if self.block_in_range or self._stop_due_to_clearance or self._approach_replan or self._tracking_lost:
                 return
             cup = self.get_block_position('base_footprint')
             if cup is not None:
@@ -872,11 +1115,17 @@ class Sequencer(Node):
             except ValueError as error:
                 self.get_logger().warn(str(error), throttle_duration_sec=2.0)
                 if self.get_block_position('base_footprint') is None:
-                    self.state = SequencerState.FAILED
+                    self._tracking_lost = True
                     self.publish_feedback(
-                        self.delivery_goal, 'Lost block position; stopping approach')
+                        self.delivery_goal, 'Lost cup tracking; stopping for stationary rescan')
                     self.navigation_goal.cancel_goal_async()
-                return  # Keep approaching until the block is inside the pickup range.
+                elif self._approach_waypoint is not None and time.monotonic() - self._approach_started >= 1.0:
+                    mapped = self.get_block_position('map')
+                    if mapped is not None and math.hypot(mapped.point.x - self._approach_waypoint[0], mapped.point.y - self._approach_waypoint[1]) >= float(self.get_parameter('cup_replan_shift').value):
+                        self._approach_replan = True
+                        self.navigation_goal.cancel_goal_async()
+                        self.publish_feedback(self.delivery_goal, 'Cup estimate changed; stopping to update approach')
+                return
             self.block_in_range = True
             self.navigation_goal.cancel_goal_async()
             self.publish_feedback(

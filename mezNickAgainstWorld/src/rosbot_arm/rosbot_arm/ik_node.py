@@ -2,6 +2,7 @@ import numpy as np
 import rclpy
 from rclpy.action import ActionServer, GoalResponse, CancelResponse
 from rclpy.node import Node
+from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.task import Future
 from rosbot_msgs.msg import IKTarget, JointControl
 from rosbot_msgs.action import Move
@@ -73,6 +74,7 @@ class IKNode(Node):
         self.stow_position = IKTarget(
             x=0.18, y=0.02, z=0.32, roll=0.0, pitch=-30.0)
         self.busy = False
+        self.timer_group = ReentrantCallbackGroup()
 
         self.pick_server = ActionServer(
             self, Move, '/pick', execute_callback=self.pick_callback,
@@ -82,6 +84,58 @@ class IKNode(Node):
             self, Move, '/place', execute_callback=self.place_callback,
             goal_callback=self.goal_callback,
             cancel_callback=self.cancel_callback)
+
+        self.stow_server = ActionServer(
+            self, Move, '/stow', execute_callback=self.stow_callback,
+            goal_callback=self.goal_callback,
+            cancel_callback=self.cancel_callback)
+
+        self.scan_server = ActionServer(
+            self, Move, '/scan_pose', execute_callback=self.scan_callback,
+            goal_callback=self.goal_callback, cancel_callback=self.cancel_callback)
+
+    async def scan_callback(self, goal_handle):
+        result = Move.Result()
+        try:
+            if goal_handle.is_cancel_requested:
+                raise ActionCanceled()
+            if self.publisher.get_subscription_count() == 0:
+                raise RuntimeError('No arm controller subscribed to /joint_control')
+            self.write_joints(inverse_kinematics(goal_handle.request), self.cur_grip)
+            await self.pause(goal_handle)
+            await self.pause(goal_handle)
+            goal_handle.succeed()
+            result.succeeded = True
+        except ActionCanceled:
+            goal_handle.canceled()
+        except Exception as error:
+            self.get_logger().error(f'Scan pose failed: {error}')
+            result.error_occured = True
+            goal_handle.abort()
+        finally:
+            self.busy = False
+        return result
+
+    async def stow_callback(self, goal_handle):
+        result = Move.Result()
+        try:
+            if goal_handle.is_cancel_requested:
+                raise ActionCanceled()
+            if self.publisher.get_subscription_count() == 0:
+                raise RuntimeError('No arm controller subscribed to /joint_control')
+            self.stow()
+            await self.pause(goal_handle)
+            goal_handle.succeed()
+            result.succeeded = True
+        except ActionCanceled:
+            goal_handle.canceled()
+        except Exception as error:
+            self.get_logger().error(f'Stow failed: {error}')
+            result.error_occured = True
+            goal_handle.abort()
+        finally:
+            self.busy = False
+        return result
 
     def goal_callback(self, request):
         if self.busy:
@@ -103,7 +157,7 @@ class IKNode(Node):
             timer.cancel()
             future.set_result(None)
 
-        timer = self.create_timer(2.0, wake)
+        timer = self.create_timer(2.0, wake, callback_group=self.timer_group)
         try:
             await future
         finally:
@@ -149,13 +203,16 @@ class IKNode(Node):
             goal_handle.canceled()
             feedback.status = 'Pick canceled'
         except Exception as error:
+            self.get_logger().error(str(error))
+            feedback.status = str(error)
+            goal_handle.publish_feedback(feedback)
             goal_handle.abort()
             result.error_occured = True
-            feedback.status = str(error)
         finally:
             self.busy = False
             feedback.busy = False
-            goal_handle.publish_feedback(feedback)
+            if goal_handle.is_active:
+                goal_handle.publish_feedback(feedback)
         return result
 
     async def place_callback(self, goal_handle):
@@ -190,13 +247,16 @@ class IKNode(Node):
             goal_handle.canceled()
             feedback.status = 'Place canceled'
         except Exception as error:
+            self.get_logger().error(str(error))
+            feedback.status = str(error)
+            goal_handle.publish_feedback(feedback)
             goal_handle.abort()
             result.error_occured = True
-            feedback.status = str(error)
         finally:
             self.busy = False
             feedback.busy = False
-            goal_handle.publish_feedback(feedback)
+            if goal_handle.is_active:
+                goal_handle.publish_feedback(feedback)
         return result
 
     def write_joints(self, angles, gripper):
@@ -225,6 +285,8 @@ def main(args=None):
     except KeyboardInterrupt:
         pass
     finally:
+        ik_node.scan_server.destroy()
+        ik_node.stow_server.destroy()
         ik_node.pick_server.destroy()
         ik_node.place_server.destroy()
         ik_node.destroy_node()

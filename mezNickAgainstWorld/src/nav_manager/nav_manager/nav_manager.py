@@ -68,6 +68,7 @@ class NavManager(Node):
             elif response.status == GoalStatus.STATUS_SUCCEEDED:
                 goal_handle.succeed()
             else:
+                self.get_logger().error(f'Underlying Nav2 action ended with status {response.status}')
                 goal_handle.abort()
             return response.result
         except Exception as error:
