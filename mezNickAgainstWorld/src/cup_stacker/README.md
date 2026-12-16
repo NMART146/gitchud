@@ -9,17 +9,21 @@ position = start_pose + odometry change. Cup and pyramid coordinates are in that
 
 ## Flow
 1. wait for `/cup_stacker/start`
-2. for each cup 1,2,3: drive to a staging point 0.6 m short of the estimated cup, look for it with the camera
-   (creeps forward if not seen), close in on it (following the camera, or odometry if the camera loses it),
-   nudge until the arm can reach, pick (hover, lower, close, lift) - **two attempts**
-3. drive down the pyramid axis to the parking point, nudge until the slot is reachable, place, reverse 0.30 m
-4. every failure is logged and the mission **continues** with the next stage / cup. Final line lists per-cup results.
+2. for each cup 1,2,3 (two attempts each):
+   * **drive:** plan the shortest forward-only (Dubins) path to a spot 0.45 m from the cup, arriving pointing at it, and follow it
+     (no staging stops, no wandering; the path planner knows the car cannot turn on the spot)
+   * **measure:** stand still, take the median of several camera detections (world coordinates), creep forward if the cup is not seen
+   * **final move:** one exact straight move so the cup ends up `pick_range` away, then pick (hover, lower, close, lift)
+   * **verify:** back off 0.18 m, look at the floor spot; cup still there = failed grab, retry
+3. **place:** if the pyramid slot is already within the arm's reach in front of the robot (bearing within 60 deg), place without driving;
+   otherwise plan the shortest path to a pose from which it is (the arm's rotation joint absorbs up to ~55 deg), place, reverse 0.20 m
+4. every failure is logged and the mission **continues**; the last line lists per-cup results.
 
 ## Files
 | file | job |
 |---|---|
 | `geometry.py`, `arm_kin.py` | pure math (poses, pure-pursuit, detours, arm IK) |
-| `motion.py` | `drive_to`, `follow_line`, `drive_straight`, reverse-out arc, stuck detection |
+| `motion.py`, `dubins.py` | pure pursuit, path following, `drive_straight`, stuck detection; Dubins shortest-path planner |
 | `arm.py` | pick / place / stow sequences |
 | `mission.py` | the state machine and all default parameters |
 | `ros_io.py`, `stack_node.py` | ROS glue + the `/cup_stacker/start` and `/cancel` services |

@@ -46,7 +46,7 @@ class Motion:
         kmax = 1.0 / self.c['min_turn_radius']
         v = min(wanted, self.c['max_speed'])
         v = min(v, max(self.c['min_speed'], 0.9 * dist_left))     # slow near the goal
-        v *= 1.0 - 0.4 * min(1.0, abs(kappa) / kmax)               # slow in tight turns
+        v *= 1.0 - 0.2 * min(1.0, abs(kappa) / kmax)               # slow a little in tight turns
         return max(self.c['min_speed'], v)
 
     # -- drive to a point --------------------------------------------------
@@ -216,6 +216,34 @@ class Motion:
             self.sleep(period)
         self.stop()
         return result
+
+    def follow_path(self, pts, lookahead=0.30, tol=0.07, speed=0.15, guard=True, timeout=60.0):
+        """Track a sampled path [(x, y, yaw), ...] with pure pursuit. Returns like drive_to ('ok' on arrival)."""
+        xy = [(p[0], p[1]) for p in pts]
+        end = xy[-1]
+        state = {'i': 0}
+
+        def carrot():
+            pose = self.get_pose()
+            best, bd = state['i'], 1e9
+            for j in range(state['i'], min(len(xy), state['i'] + 80)):
+                d = math.hypot(xy[j][0] - pose[0], xy[j][1] - pose[1])
+                if d < bd:
+                    best, bd = j, d
+            state['i'] = best
+            acc, j = 0.0, best
+            while j + 1 < len(xy) and acc < lookahead:
+                acc += math.hypot(xy[j + 1][0] - xy[j][0], xy[j + 1][1] - xy[j][1])
+                j += 1
+            return xy[j]
+
+        def done():
+            p = self.get_pose()
+            return math.hypot(p[0] - end[0], p[1] - end[1]) <= tol
+
+        r = self.drive_to(carrot, tol=0.0, speed=speed, guard=guard, timeout=timeout,
+                          stop_when=done, allow_reverse_out=False)
+        return 'ok' if r == 'stopped' else r
 
     def drive_path(self, waypoints, tol=0.12, final_tol=0.08, **kw):
         """Visit several points in order. Stops at the first failure."""

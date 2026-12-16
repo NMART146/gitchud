@@ -136,6 +136,14 @@ class RobotIO(Node):
         n = len(hits)
         return (sum(h[1] for h in hits) / n, sum(h[2] for h in hits) / n, sum(h[3] for h in hits) / n)
 
+    def samples(self, ref, radius, max_age, zmax=None):
+        """All detections within `radius` of world point `ref` newer than max_age: [(x, y, z), ...]."""
+        now = time.monotonic()
+        with self._lock:
+            return [(d[1], d[2], d[3]) for d in self._dets if now - d[0] <= max_age
+                    and math.hypot(d[1] - ref[0], d[2] - ref[1]) <= radius
+                    and (zmax is None or d[3] <= zmax)]
+
     # ----- lidar guard
     def front_range(self):
         if not self.p['use_guard'] or self._scan is None or time.monotonic() - self._scan_t > 1.0:
