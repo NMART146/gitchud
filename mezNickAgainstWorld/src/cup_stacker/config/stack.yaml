@@ -1,0 +1,38 @@
+# All coordinates are in the same "map" frame as your old pyramid.yaml (metres, radians).
+# Write floats with a decimal point (0.15, not 0) wherever you can.
+cup_stacker:
+  ros__parameters:
+    # ---- where the robot is placed when you press start ----
+    start_pose: [-3.6886, -2.6476, 0.6399]     # x, y, yaw(rad). Put the robot here, pointing this way.
+
+    # ---- cups and pyramid ----
+    cup_estimates: [-2.64, -2.33, -2.85, -2.08, -3.14, -1.77]   # cup1 x,y  cup2 x,y  cup3 x,y
+    pick_order: [1, 2, 3]
+    pyramid_origin: [-2.31, -2.70]      # centre of the two bottom cups (free floor past cup 1, checked on Robo_Lab map)
+    pyramid_axis_deg: -999.0            # -999 = robot faces the pyramid along the line from start_pose
+    slot_offsets: [0.0, 0.06, 0.0, -0.06, 0.0, 0.0]   # cup1 u,v  cup2 u,v  cup3 u,v  (u forward, v left of the axis)
+    slot_heights: [0.05, 0.05, 0.13]    # gripper height when releasing cups 1, 2, 3
+
+    # ---- driving (fill these in from base_test speeds / turn) ----
+    cmd_vel_topic: /controller/cmd_vel   # /cmd_vel is only heard by odom_publisher on this robot (see base_test probe)
+    min_speed: 0.10
+    max_speed: 0.20
+    drive_speed: 0.15
+    approach_speed: 0.10
+    yaw_gain: 1.0
+    min_turn_radius: 0.45
+    use_guard: true                     # stop if the lidar sees something closer than guard_distance ahead
+    guard_distance: 0.20
+    lidar_forward_deg: 0.0              # where "straight ahead" is in the lidar frame
+
+    # ---- arm ----
+    stow_angles: [0.0, 35.0, -91.0, -64.0, 0.0]   # raw servo degrees; tune with arm_tool raw ...
+    open_grip: 100
+    close_grip: 520
+    pick_range: 0.29
+    park_distance: 0.27
+
+    # ---- behaviour ----
+    pick_attempts: 2
+    place_after_failed_pick: true
+    continue_on_failure: true
