@@ -3,7 +3,7 @@
   <BehaviorTree ID="MainTree">
     <Sequence name="ApproachBlock">
       <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
-      <FollowPath path="{path}" controller_id="FollowPath"/>
+      <FollowPath path="{path}" controller_id="FollowPath" goal_checker_id="cup_goal_checker"/>
     </Sequence>
   </BehaviorTree>
 </root>

@@ -20,7 +20,7 @@ from tf2_geometry_msgs import do_transform_point
 from tf2_ros import Buffer, TransformListener, TransformException
 
 
-PICKUP_REACH_MARGIN = 0.03  # Metres of spare forward reach before stopping.
+PICKUP_REACH_MARGIN = 0.015  # Metres of spare forward reach before stopping.
 
 
 class SequencerState(Enum):
@@ -68,14 +68,14 @@ class Sequencer(Node):
         # from the previous -0.035 m calibration; tune with care near the floor.
         self.declare_parameter('pick_vertical_offset', -0.0858)
         # Distance to the estimated cup center when planning the final approach.
-        self.declare_parameter('cup_approach_standoff', 0.32)
+        self.declare_parameter('cup_approach_standoff', 0.31)
         # Staging waypoint is outside the cup; NEVER navigate to cup center.
         self.declare_parameter('cup_estimate_standoff', 0.50)
         # Minimum base_footprint-to-cup-center clearance; calibrate to chassis.
         self.declare_parameter('cup_min_center_clearance', 0.28)
         # Reject detections not near the requested cup (three red cups).
-        self.declare_parameter('cup_match_radius', 0.15)
-        self.declare_parameter('cup_detection_max_age', 1.5)
+        self.declare_parameter('cup_match_radius', 0.25)
+        self.declare_parameter('cup_detection_max_age', 3.0)
         self.declare_parameter('nav_stall_timeout', 18.0)
         self.declare_parameter('nav_min_progress', 0.05)
 
@@ -101,37 +101,68 @@ class Sequencer(Node):
         self.subscriber = self.create_subscription(
             BlockDetection, '/cv4cups/cup_detections',
             self.block_callback, 10)
+        self.pending_detections = []
+        self.create_timer(0.1, self.process_detections)
         self.block_locations = {
             'red': None,
             'green': None,
             'blue': None,
         }
     def block_callback(self, msg):
-        color = msg.color.lower()
-        if color not in self.block_locations:
+        if msg.color.lower() != self.target_color:
             return
-        # Accept only observations of the requested cup; otherwise three red
-        # cups can cause the robot to steer toward a different target.
-        if self.estimated_cup_xy is not None and color == self.target_color:
+        if not msg.header.frame_id or not all(math.isfinite(v) for v in (
+                msg.position.x, msg.position.y, msg.position.z)):
+            return
+        self.pending_detections.append(msg)
+        self.pending_detections = self.pending_detections[-100:]
+
+    def process_detections(self):
+        if self.estimated_cup_xy is None or self.state not in (
+                SequencerState.MOVING_TO_BLOCK_ESTIMATE,
+                SequencerState.MOVING_TO_BLOCK_IN_SIGHT):
+            self.pending_detections.clear()
+            return
+        now = self.get_clock().now()
+        pending = []
+        matches = []
+        for msg in self.pending_detections:
+            stamp = Time.from_msg(msg.header.stamp, clock_type=now.clock_type)
+            age = (now - stamp).nanoseconds / 1e9
+            if age > float(self.get_parameter('cup_detection_max_age').value):
+                continue
+            if age < 0.0:
+                pending.append(msg)
+                continue
+            point = PointStamped(header=msg.header, point=msg.position)
             try:
-                stamp = Time.from_msg(msg.header.stamp, clock_type=self.get_clock().clock_type)
-                point = PointStamped()
-                point.header = msg.header
-                point.point = msg.position
-                transform = self.tf_buffer.lookup_transform(
-                    'map', msg.header.frame_id, stamp)
-                map_point = do_transform_point(point, transform).point
-                radius = float(self.get_parameter('cup_match_radius').value)
-                if math.hypot(map_point.x - self.estimated_cup_xy[0],
-                              map_point.y - self.estimated_cup_xy[1]) > radius:
-                    return
-            except TransformException:
-                return
-        self.block_locations[color] = msg
-        self.get_logger().info(
-            f'Received {color} cup at '
-            f'({msg.position.x:.2f}, {msg.position.y:.2f}, {msg.position.z:.2f})',
-            throttle_duration_sec=1.0)
+                transform = self.tf_buffer.lookup_transform('map', msg.header.frame_id, stamp)
+                odom_tf = self.tf_buffer.lookup_transform('odom', msg.header.frame_id, stamp)
+            except TransformException as error:
+                pending.append(msg)
+                self.get_logger().warn(f'Cup received; waiting for TF: {error}', throttle_duration_sec=2.0)
+                continue
+            mapped = do_transform_point(point, transform).point
+            score = math.hypot(mapped.x - self.estimated_cup_xy[0], mapped.y - self.estimated_cup_xy[1])
+            if not math.isfinite(score) or score > float(self.get_parameter('cup_match_radius').value):
+                self.get_logger().warn(f'Cup outside match radius: map ({mapped.x:.2f}, {mapped.y:.2f}), error {score:.2f} m', throttle_duration_sec=2.0)
+                continue
+            odom_point = do_transform_point(point, odom_tf)
+            odom_point.header.stamp = msg.header.stamp
+            if self.approach_block is not None:
+                old = self.approach_block.point
+                if math.hypot(old.x - odom_point.point.x, old.y - odom_point.point.y) > 0.15:
+                    continue
+            matches.append((score, -stamp.nanoseconds, msg, odom_point))
+        self.pending_detections = pending[-100:]
+        if matches:
+            score, _, msg, odom_point = min(matches, key=lambda item: (item[0], item[1]))
+            old = self.block_locations.get(self.target_color)
+            if old is None or Time.from_msg(msg.header.stamp).nanoseconds >= Time.from_msg(old.header.stamp).nanoseconds:
+                self.block_locations[self.target_color] = msg
+                if self.state == SequencerState.MOVING_TO_BLOCK_IN_SIGHT:
+                    self.approach_block = odom_point
+                self.get_logger().info(f'Accepted cup, map estimate error {score:.2f} m', throttle_duration_sec=1.0)
         self.navigation_feedback_callback(None)
 
     def goal_callback(self, request):
@@ -152,6 +183,7 @@ class Sequencer(Node):
                         request.estimated_x, request.estimated_y))):
                 return GoalResponse.REJECT
 
+        self.pending_detections.clear()
         self.target_color = color if mode != 'place' else None
         self.block_locations = {color: None for color in self.block_locations}
         self.block_found = False
@@ -257,7 +289,7 @@ class Sequencer(Node):
             self.get_logger().error(self._nav_stall_reason)
             self.navigation_goal.cancel_goal_async()
 
-    async def _wait_for_cup_detection(self, goal_handle, timeout_sec=3.0):
+    async def _wait_for_cup_detection(self, goal_handle, timeout_sec=8.0):
         # ROS2 executor-aware wait: timers wake a rclpy Future; does not block
         # subscriptions while waiting for a cup at the staging position.
         done = Future(executor=self.executor)
@@ -407,6 +439,8 @@ class Sequencer(Node):
             if not self.navigation_client.server_is_ready():
                 raise RuntimeError('Navigation server is not ready')
 
+            if not await self._wait_for_cup_detection(goal_handle):
+                raise RuntimeError("No fresh matching cup after staging")
             color = goal_handle.request.block_color.lower()
             detection = self.block_locations.get(color)
             if detection is None:
@@ -430,7 +464,7 @@ class Sequencer(Node):
                 'map', 'base_footprint', Time()).transform.translation
             yaw = math.atan2(block.y - robot.y, block.x - robot.x)
             stand_off = float(self.get_parameter('cup_approach_standoff').value)
-            if not math.isfinite(stand_off) or stand_off <= 0.0:
+            if not math.isfinite(stand_off) or stand_off <= float(self.get_parameter('cup_min_center_clearance').value):
                 raise ValueError('cup_approach_standoff must be positive and finite')
             distance_to_block = math.hypot(block.x - robot.x, block.y - robot.y)
             min_clearance = float(self.get_parameter('cup_min_center_clearance').value)

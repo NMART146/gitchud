@@ -114,26 +114,23 @@ class cv4cups(Node):
 		cups = [(p, c) for _, p, c in sorted(candidates, key=lambda item: item[0])]
 
 		debugImg = colorImg.copy()
-		if cups:
-			point, contour = cups[0]
+		for point, contour in cups:
 			cv2.drawContours(debugImg, [contour], -1, (0, 255, 0), 2)
 			cv2.circle(debugImg, point, 5, (255, 0, 0), 3)
 		self.publish_debug(debugImg, color.header)
 		self.last_overlay_stamp = self.get_clock().now()
-		if not cups or self.info_size != (color.width, color.height):
+		if self.info_size != (color.width, color.height):
 			return
-		depth_point = self.get_median_depth_m(depthImg, contour)
-		if depth_point is None:
-			return
-		full_point = self.pixel_to_3d(point[0], point[1], depth_point) # full point in 3d camera optical frame
-		if full_point is None:
-			return
-		full_point = self.coord_adjust(full_point)
-		coord_msg = BlockDetection()
-		coord_msg.position = Point(x=float(full_point[0]), y=float(full_point[1]), z=float(full_point[2]))
-		coord_msg.header = Header(stamp=color.header.stamp, frame_id='base_link')
-		coord_msg.color = "red"
-		self.coord_pub.publish(coord_msg)
+		for depth_point, point, contour in candidates:
+			full_point = self.pixel_to_3d(point[0], point[1], depth_point)
+			if full_point is None:
+				continue
+			full_point = self.coord_adjust(full_point)
+			coord_msg = BlockDetection()
+			coord_msg.position = Point(x=float(full_point[0]), y=float(full_point[1]), z=float(full_point[2]))
+			coord_msg.header = Header(stamp=color.header.stamp, frame_id='base_link')
+			coord_msg.color = 'red'
+			self.coord_pub.publish(coord_msg)
 
 
 	def publish_debug(self, image, header):
